@@ -1,3 +1,4 @@
+/* RespondRadar - Injected UI Styles */
 
 #respond-radar-widget {
   position: fixed;
@@ -103,6 +104,7 @@
   transform: scale(1.03);
 }
 
+/* In-Page Minimalist Pill & Overflow Menu */
 .radar-inpage-pill {
   display: inline-flex;
   align-items: center;
@@ -243,11 +245,16 @@
   color: #fff;
 }
 
+/* Global Vector Lucide Icon Alignment */
 .radar-svg-icon {
   display: inline-block !important;
   vertical-align: middle !important;
   flex-shrink: 0 !important;
 }
+
+/* ========================================================= */
+/* Floating Dropdown Menu: Identidad Unificada Cyber-Dark     */
+/* ========================================================= */
 
 .radar-floating-menu {
   position: absolute;
@@ -272,6 +279,7 @@
   overflow-y: auto !important;
 }
 
+/* Header del Menú */
 .rf-header {
   display: flex;
   align-items: center;
@@ -372,6 +380,7 @@
   color: #fff;
 }
 
+/* Navegación por Pestañas Segmentadas (Estilo exacto de nav-segmented del popup) */
 .rf-nav-tabs {
   display: flex;
   background: #0b0f17;
@@ -422,6 +431,7 @@
   font-weight: 700;
 }
 
+/* Contenido de Pestañas */
 .rf-tab-content {
   display: none;
   flex-direction: column;
@@ -432,6 +442,7 @@
   display: flex;
 }
 
+/* Tarjetas Modulares */
 .rf-module-card {
   background: transparent;
   border: none;
@@ -478,6 +489,7 @@
   margin: 3px 0;
 }
 
+/* Selector de Planes */
 .rf-plan-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -526,6 +538,7 @@
   font-weight: 700;
 }
 
+/* Selector de Etapas */
 .rf-stage-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -624,6 +637,7 @@
   font-weight: 700;
 }
 
+/* Módulo de Fecha de Dinero / Seguimiento */
 .rf-followup-card {
   border-color: rgba(245, 158, 11, 0.18);
   background: rgba(245, 158, 11, 0.025);
@@ -766,6 +780,7 @@
   color: #000;
 }
 
+/* Acciones Principales */
 .rf-actions-card {
   gap: 6px;
 }
@@ -807,6 +822,7 @@
   color: #ffffff !important;
 }
 
+/* Tarjeta Resumen de Venta Cerrada */
 .rf-sale-summary-card {
   background: linear-gradient(135deg, rgba(30, 27, 75, 0.6), rgba(15, 23, 42, 0.85)) !important;
   border: 1px solid rgba(234, 179, 8, 0.45) !important;
@@ -893,6 +909,7 @@
   color: #fecaca;
 }
 
+/* Tab 2: Reasignar Asesor */
 .rf-team-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -931,6 +948,7 @@
   font-weight: 700;
 }
 
+/* Tab 3: Herramientas Radar */
 .rf-tools-list {
   display: flex;
   flex-direction: column;
@@ -974,6 +992,7 @@
   color: #94a3b8;
 }
 
+/* Botón Desactivar IA / Sales Agent */
 .rf-btn-stop-ai {
   background: rgba(244, 63, 94, 0.08) !important;
   border: 1px solid rgba(244, 63, 94, 0.3) !important;
@@ -1013,6 +1032,7 @@
   color: #ffffff;
 }
 
+/* Botones Rápidos en el Header Pill */
 .radar-pill-stage-btn {
   display: inline-flex;
   align-items: center;
@@ -1088,6 +1108,7 @@
   font-weight: 800;
 }
 
+/* Botón Rápido de Fecha Dinero en el Header Pill */
 .radar-pill-followup-btn {
   display: inline-flex;
   align-items: center;
@@ -1133,6 +1154,7 @@
   color: #fde047;
 }
 
+/* Alerta Urgente en la lista de chats del Sidebar */
 .radar-chat-badge.has-urgent-followup {
   border-color: #ef4444 !important;
   box-shadow: 0 0 10px rgba(239, 68, 68, 0.5) !important;
@@ -1145,6 +1167,7 @@
   100% { transform: scale(1); }
 }
 
+/* Compact Pill Legacy Support */
 .radar-pill-compact {
   display: inline-flex;
   align-items: center;
@@ -1257,6 +1280,7 @@
   transform: scale(1.1);
 }
 
+/* Expanded Controls Bar */
 .radar-expanded-bar {
   display: flex;
   align-items: center;
@@ -1378,6 +1402,7 @@
   color: #ffffff;
 }
 
+/* Follow Popover (Cyber-Dark Obsidian & Electric Cyan — Gemelo del Popup) */
 .radar-popover {
   position: absolute;
   top: calc(100% + 8px);
@@ -1399,6 +1424,7 @@
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
+/* Stack de Planes a Apartar (Diseño gemelo a las tarjetas lead-card del popup) */
 .rf-popover-plans-stack {
   display: flex;
   flex-direction: column;
@@ -1457,6 +1483,7 @@
   font-weight: 500;
 }
 
+/* Botón 'Apartar ⚡' — Idéntico a .btn-card-open del popup */
 .rf-popover-plan-card .rf-plan-badge {
   display: inline-flex;
   align-items: center;
@@ -1480,6 +1507,7 @@
   box-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
 }
 
+/* Variantes de Plan */
 .rf-popover-plan-card.plan-starter:hover {
   border-color: rgba(245, 158, 11, 0.5);
 }
@@ -1532,6 +1560,7 @@
   font-weight: 600;
 }
 
+/* In-Page Toast Notification (cuando estás con la pestaña enfocada) */
 .radar-toast-container {
   position: fixed;
   top: 24px;
@@ -1744,6 +1773,304 @@
   background: rgba(255, 255, 255, 0.08);
 }
 
+/* In-Page Sale Dock Flotante Resistente */
+#radar-inpage-sale-modal.radar-sale-dock-overlay,
+.radar-modal-overlay.radar-sale-dock-overlay {
+  position: fixed !important;
+  bottom: 24px !important;
+  right: 28px !important;
+  top: auto !important;
+  left: auto !important;
+  inset: auto !important;
+  width: auto !important;
+  height: auto !important;
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  z-index: 1000002 !important;
+  pointer-events: none !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-end !important;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+}
+
+#radar-inpage-sale-modal .radar-sale-dock-box {
+  pointer-events: auto !important;
+  width: 380px !important;
+  max-width: calc(100vw - 40px) !important;
+  max-height: calc(100vh - 60px) !important;
+  overflow-y: auto !important;
+  background: rgba(15, 23, 42, 0.96) !important;
+  backdrop-filter: blur(16px) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  border: 1px solid rgba(56, 189, 248, 0.35) !important;
+  border-radius: 14px !important;
+  padding: 16px !important;
+  box-shadow: 0 25px 60px rgba(0, 0, 0, 0.85), 0 0 25px rgba(56, 189, 248, 0.15) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 11px !important;
+  color: #f8fafc !important;
+  font-size: 12.5px !important;
+  animation: radarDockSlideUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) !important;
+}
+
+#radar-inpage-sale-modal .radar-sale-dock-box::-webkit-scrollbar {
+  width: 5px;
+}
+#radar-inpage-sale-modal .radar-sale-dock-box::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.3);
+  border-radius: 4px;
+}
+
+/* Dock Minibar (Barra Compacta Minimizada) - Oculta por defecto, solo visible con .is-minimized */
+.radar-sale-dock-minibar {
+  display: none !important;
+  pointer-events: auto !important;
+  background: rgba(15, 23, 42, 0.95) !important;
+  backdrop-filter: blur(14px) !important;
+  -webkit-backdrop-filter: blur(14px) !important;
+  border: 1px solid rgba(56, 189, 248, 0.4) !important;
+  border-radius: 24px !important;
+  padding: 6px 12px 6px 14px !important;
+  box-shadow: 0 12px 35px rgba(0, 0, 0, 0.75), 0 0 15px rgba(56, 189, 248, 0.2) !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 12px !important;
+  color: #f8fafc !important;
+  font-size: 12px !important;
+  cursor: pointer !important;
+  animation: radarDockSlideUp 0.18s ease-out !important;
+  transition: all 0.2s ease !important;
+}
+
+#radar-inpage-sale-modal.is-minimized .radar-sale-dock-minibar {
+  display: flex !important;
+}
+
+#radar-inpage-sale-modal.is-minimized .radar-sale-dock-box {
+  display: none !important;
+}
+
+.radar-sale-dock-minibar:hover {
+  border-color: #38bdf8 !important;
+  box-shadow: 0 15px 40px rgba(0, 0, 0, 0.85), 0 0 20px rgba(56, 189, 248, 0.3) !important;
+}
+
+.radar-dock-mini-info {
+  display: flex !important;
+  align-items: center !important;
+  gap: 7px !important;
+  min-width: 0 !important;
+}
+
+.radar-dock-mini-crown {
+  display: flex !important;
+  align-items: center !important;
+  color: #fbbf24 !important;
+}
+
+.radar-dock-mini-name {
+  color: #f1f5f9 !important;
+  font-weight: 700 !important;
+  font-size: 12px !important;
+  max-width: 140px !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.radar-dock-mini-plan {
+  background: rgba(56, 189, 248, 0.2) !important;
+  border: 1px solid rgba(56, 189, 248, 0.4) !important;
+  color: #7dd3fc !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  padding: 1px 6px !important;
+  border-radius: 10px !important;
+  text-transform: uppercase !important;
+}
+
+.radar-dock-mini-actions {
+  display: flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+}
+
+.radar-dock-mini-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  color: #cbd5e1 !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  padding: 3px 8px !important;
+  border-radius: 6px !important;
+  cursor: pointer !important;
+  transition: all 0.15s ease !important;
+}
+
+.radar-dock-mini-btn:hover {
+  background: rgba(56, 189, 248, 0.25) !important;
+  border-color: #38bdf8 !important;
+  color: #38bdf8 !important;
+}
+
+.radar-dock-mini-close {
+  color: #94a3b8 !important;
+  padding: 3px 6px !important;
+}
+
+.radar-dock-mini-close:hover {
+  color: #ef4444 !important;
+  border-color: #ef4444 !important;
+  background: rgba(239, 68, 68, 0.15) !important;
+}
+
+/* 1-Click Chat Link Banner */
+.radar-dock-link-banner {
+  background: rgba(30, 41, 59, 0.75) !important;
+  border: 1px solid rgba(56, 189, 248, 0.25) !important;
+  border-radius: 8px !important;
+  padding: 8px 10px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+}
+
+.radar-dock-link-text {
+  display: flex !important;
+  flex-direction: column !important;
+  min-width: 0 !important;
+  flex: 1 !important;
+}
+
+.radar-dock-link-tag {
+  font-size: 9.5px !important;
+  font-weight: 700 !important;
+  color: #38bdf8 !important;
+  letter-spacing: 0.5px !important;
+  text-transform: uppercase !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+}
+
+.radar-dock-link-url {
+  font-size: 10.5px !important;
+  color: #94a3b8 !important;
+  font-family: monospace !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.radar-dock-link-copy-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  background: rgba(56, 189, 248, 0.2) !important;
+  border: 1px solid #38bdf8 !important;
+  color: #7dd3fc !important;
+  font-weight: 700 !important;
+  font-size: 11px !important;
+  padding: 6px 10px !important;
+  border-radius: 6px !important;
+  cursor: pointer !important;
+  white-space: nowrap !important;
+  transition: all 0.15s ease !important;
+}
+
+.radar-dock-link-copy-btn:hover {
+  background: rgba(56, 189, 248, 0.35) !important;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.3) !important;
+  transform: scale(1.02) !important;
+}
+
+.radar-dock-link-copy-btn.copied {
+  background: rgba(16, 185, 129, 0.25) !important;
+  border-color: #10b981 !important;
+  color: #6ee7b7 !important;
+  box-shadow: 0 0 12px rgba(16, 185, 129, 0.35) !important;
+}
+
+/* Input wrap with quick paste button */
+.radar-dock-input-wrap {
+  position: relative !important;
+  display: flex !important;
+  align-items: center !important;
+}
+
+.radar-dock-input-wrap .radar-field-input {
+  width: 100% !important;
+  padding-right: 74px !important;
+}
+
+.radar-dock-paste-btn {
+  position: absolute !important;
+  right: 5px !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  color: #cbd5e1 !important;
+  font-size: 10.5px !important;
+  font-weight: 600 !important;
+  padding: 3px 7px !important;
+  border-radius: 4px !important;
+  cursor: pointer !important;
+  transition: all 0.15s ease !important;
+}
+
+.radar-dock-paste-btn:hover {
+  background: rgba(56, 189, 248, 0.2) !important;
+  border-color: #38bdf8 !important;
+  color: #38bdf8 !important;
+}
+
+/* Visual color tags for distinct fields */
+.radar-dock-field-tag {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  padding: 2px 7px !important;
+  border-radius: 4px !important;
+  letter-spacing: 0.3px !important;
+}
+
+.tag-amount {
+  background: rgba(245, 158, 11, 0.15) !important;
+  color: #fbbf24 !important;
+  border: 1px solid rgba(245, 158, 11, 0.3) !important;
+}
+
+.tag-hfm {
+  background: rgba(56, 189, 248, 0.15) !important;
+  color: #38bdf8 !important;
+  border: 1px solid rgba(56, 189, 248, 0.3) !important;
+}
+
+.tag-invoice {
+  background: rgba(16, 185, 129, 0.15) !important;
+  color: #34d399 !important;
+  border: 1px solid rgba(16, 185, 129, 0.3) !important;
+}
+
+.tag-telegram {
+  background: rgba(96, 165, 250, 0.15) !important;
+  color: #93c5fd !important;
+  border: 1px solid rgba(96, 165, 250, 0.3) !important;
+}
+
 .radar-modal-overlay {
   position: fixed;
   inset: 0;
@@ -1883,11 +2210,12 @@
   background: #16a34a;
 }
 
+/* In-Chat List Badges for Leads (Respond.io Sidebar) */
 .radar-has-badge {
   display: flex !important;
   align-items: center !important;
   min-width: 0 !important;
-  max-width: calc(100% - 70px) !important;
+  max-width: 100% !important;
 }
 
 .radar-has-badge > span:first-child {
@@ -1904,8 +2232,10 @@
   gap: 3px !important;
   font-size: 10px !important;
   font-weight: 700 !important;
-  line-height: 1.2 !important;
-  padding: 1.5px 6px !important;
+  line-height: 1 !important;
+  height: 20px !important;
+  box-sizing: border-box !important;
+  padding: 0 6px !important;
   border-radius: 9999px !important;
   margin-left: 6px !important;
   white-space: nowrap !important;
@@ -1915,6 +2245,7 @@
   letter-spacing: 0.2px !important;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4) !important;
   transition: all 0.15s ease !important;
+  vertical-align: middle !important;
 }
 
 .radar-chat-badge.team-mine {
@@ -2024,6 +2355,10 @@
   color: #fbcfe8 !important;
   box-shadow: 0 0 8px rgba(236, 72, 153, 0.35) !important;
 }
+
+/* ========================================================= */
+/* Radar DOM Scan Inspector Modal & Button                   */
+/* ========================================================= */
 
 .radar-btn-scan-mini {
   background: rgba(56, 189, 248, 0.15) !important;
@@ -2207,6 +2542,10 @@
   box-shadow: 0 0 15px rgba(2, 132, 199, 0.4);
 }
 
+/* ========================================================= */
+/* Radar Crawl 3 Days Modal & Toast                          */
+/* ========================================================= */
+
 .radar-crawl-highlight-card {
   background: linear-gradient(135deg, rgba(6, 78, 59, 0.6), rgba(15, 23, 42, 0.9));
   border: 1px solid rgba(16, 185, 129, 0.6);
@@ -2311,6 +2650,10 @@
   color: #f8fafc;
   font-weight: 600;
 }
+
+/* ========================================================= */
+/* Radar Sales Copilot HUD & AI Suggestion Box               */
+/* ========================================================= */
 
 .radar-copilot-hud {
   position: fixed;
@@ -2429,6 +2772,10 @@
   box-shadow: 0 0 10px rgba(56, 189, 248, 0.2);
 }
 
+/* ========================================================= */
+/* Radar Composer AI Badge (Disponible en Todos los Chats)   */
+/* ========================================================= */
+
 .radar-composer-ai-badge {
   position: absolute;
   top: -28px;
@@ -2479,6 +2826,7 @@
   border-color: rgba(255, 255, 255, 0.3);
 }
 
+/* Apartar Lead Button & Animations */
 .radar-btn-apartar {
   background: linear-gradient(135deg, #059669, #10b981) !important;
   color: #ffffff !important;
@@ -2505,6 +2853,9 @@
   transform: translateY(0) scale(0.98) !important;
 }
 
+/* =========================================================================
+   RespondRadar Flash HUD — Linear Pure Slate (Solid, High-Contrast SaaS)
+   ========================================================================= */
 .radar-flash-hud {
   position: fixed;
   top: 18px;
@@ -2606,6 +2957,178 @@
   padding-left: 5px;
   border-left: 1px solid rgba(52, 211, 153, 0.4);
   font-size: 10.5px;
+}
+
+.radar-flash-operator-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.radar-operator-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(30, 41, 59, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  padding: 3px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.radar-operator-chip:hover {
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.radar-hud-admin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  padding: 3px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.radar-hud-admin-pill:hover {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fde68a;
+}
+
+.radar-turn-req-alert {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.radar-turn-req-title {
+  font-size: 11.5px;
+  color: #fef3c7;
+  line-height: 1.35;
+}
+
+.radar-turn-req-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.radar-turn-btn-approve {
+  flex: 1;
+  background: #10b981;
+  color: #022c22;
+  border: none;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.radar-turn-btn-reject {
+  background: rgba(30, 41, 59, 0.9);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.radar-admin-floating-alert {
+  position: fixed;
+  top: 70px;
+  right: 22px;
+  z-index: 2147483646;
+  width: 340px;
+  background: #0f172a;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.65);
+  border-radius: 12px;
+  padding: 12px 14px;
+  color: #f8fafc;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.radar-admin-alert-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fbbf24;
+  margin-bottom: 6px;
+}
+
+.radar-admin-alert-close {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.radar-admin-alert-body {
+  font-size: 12.5px;
+  color: #e2e8f0;
+  line-height: 1.45;
+  margin-bottom: 10px;
+}
+
+.radar-admin-alert-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.radar-admin-btn-grant {
+  flex: 1;
+  background: linear-gradient(135deg, #10b981, #059669);
+  color: #fff;
+  border: none;
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.radar-admin-btn-stop {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.radar-admin-btn-panel {
+  background: rgba(30, 41, 59, 0.9);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .radar-flash-stats {
@@ -2798,6 +3321,9 @@
   color: #ffffff;
 }
 
+/* =========================================================================
+   Modal de Resumen de Leads Apartados — Linear Pure Slate
+   ========================================================================= */
 .radar-apartados-modal-overlay {
   position: fixed;
   inset: 0;
@@ -3181,4 +3707,519 @@
   border-color: #475569;
   color: #ffffff;
 }
+
+/* =========================================================================
+   RespondRadar - Botones Rápidos en Barra Izquierda (All & Mine)
+   ========================================================================= */
+
+#radar-rail-inbox-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 48px;
+  margin-top: 4px;
+  position: relative;
+  z-index: 1005;
+}
+
+.radar-rail-divider {
+  width: 20px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 6px auto;
+  border-radius: 1px;
+}
+
+.radar-rail-item {
+  position: relative;
+  width: 44px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 8px;
+  margin-bottom: 6px;
+  color: #94a3b8;
+  transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  user-select: none;
+  outline: none;
+}
+
+.radar-rail-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  transform: scale(1.05);
+}
+
+.radar-rail-item.is-active {
+  color: #38bdf8 !important;
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.radar-rail-active-indicator {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  height: 36px;
+  border-radius: 0 4px 4px 0;
+  background: #38bdf8;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+}
+
+.radar-rail-item.is-active .radar-rail-active-indicator {
+  opacity: 1;
+}
+
+.radar-rail-icon-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.radar-rail-icon-wrap i,
+.radar-rail-icon-wrap svg {
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+  display: inline-block;
+  transition: color 0.15s ease, fill 0.15s ease;
+}
+
+.radar-rail-tooltip {
+  position: absolute;
+  left: 54px;
+  top: 50%;
+  transform: translateY(-50%) translateX(-6px);
+  background: #ffffff;
+  color: #0f172a;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 8px;
+  white-space: nowrap;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.15s cubic-bezier(0.16, 1, 0.3, 1), transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+  z-index: 9999999;
+  letter-spacing: 0.1px;
+}
+
+.radar-rail-tooltip::before {
+  content: '';
+  position: absolute;
+  left: -5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 0;
+  height: 0;
+  border-top: 5px solid transparent;
+  border-bottom: 5px solid transparent;
+  border-right: 5px solid #ffffff;
+}
+
+.radar-rail-item:hover .radar-rail-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(-50%) translateX(0);
+}
+
+/* =========================================================================
+   RespondRadar - Integración de Pill en Barra Superior de Conversación
+   ========================================================================= */
+
+/* Ocultar botones innecesarios en la barra superior del chat activo */
+[data-pendo="inbox-conversation-actions-collaborator"],
+[data-pw="btn-collaborators"],
+button:has([data-pendo="inbox-conversation-actions-collaborator"]),
+[data-pendo="messages-search-messages"],
+[data-pw="btn-search-messages"],
+button:has([data-pendo="messages-search-messages"]),
+[data-pw="btn-call-popup"],
+button:has([data-pw="btn-call-popup"]),
+[data-pendo="messages-close-conv"],
+[data-pw="btn-mark-done"],
+button:has([data-pendo="messages-close-conv"]),
+button:has([data-pw="btn-mark-done"]) {
+  display: none !important;
+}
+
+/* Cuando el widget está incrustado nativamente en el header del chat */
+#respond-radar-widget.docked-in-header {
+  position: relative !important;
+  top: auto !important;
+  right: auto !important;
+  z-index: 100 !important;
+  margin: 0 4px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  box-shadow: none !important;
+  background: transparent !important;
+}
+
+#respond-radar-widget.docked-in-header .radar-inpage-pill {
+  margin: 0 !important;
+  height: 30px !important;
+  box-sizing: border-box !important;
+}
+
+/* =========================================================================
+   RespondRadar - Ocultar Banner de Advertencia de Créditos de IA Excedidos
+   ========================================================================= */
+
+[data-testid="ai-credit-banner"],
+div:has(> [data-testid="ai-credit-banner"]),
+.v-col:has([data-testid="ai-credit-banner"]) {
+  display: none !important;
+}
+
+/* =========================================================================
+   RespondRadar - Botón & Menú de Videos Rápidos HFM en Composer Toolbar
+   ========================================================================= */
+
+.radar-video-composer-btn-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.radar-video-composer-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+  margin: 0 1px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  user-select: none;
+}
+
+.radar-video-composer-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+}
+
+.radar-video-composer-btn.active,
+.radar-video-composer-btn:active {
+  background: rgba(56, 189, 248, 0.15);
+  color: #38bdf8;
+}
+
+.radar-video-composer-icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+  stroke: currentColor;
+}
+
+.radar-video-menu {
+  position: fixed;
+  z-index: 9999999;
+  min-width: 320px;
+  max-height: 82vh;
+  overflow-y: auto;
+  background: rgba(15, 23, 42, 0.96);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 12px;
+  box-shadow: 0 18px 45px rgba(0, 0, 0, 0.88), 0 0 20px rgba(56, 189, 248, 0.16);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  animation: radarMenuFadeIn 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+  user-select: none;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(56, 189, 248, 0.3) transparent;
+}
+
+.radar-video-menu::-webkit-scrollbar {
+  width: 4px;
+}
+
+.radar-video-menu::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.35);
+  border-radius: 4px;
+}
+
+.radar-video-menu::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes radarMenuFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.radar-video-menu-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 6px 6px;
+}
+
+.rvm-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #38bdf8;
+  letter-spacing: 0.3px;
+}
+
+.rvm-badge {
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.15);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.rvm-section-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  padding: 6px 6px 3px 6px;
+  margin-top: 2px;
+}
+
+.radar-video-menu-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.08);
+  margin: 4px 2px;
+}
+
+.radar-video-menu-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.radar-video-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s ease;
+  font-family: inherit;
+}
+
+.radar-video-menu-item:hover {
+  background: rgba(56, 189, 248, 0.1);
+  border-color: rgba(56, 189, 248, 0.28);
+  transform: translateX(2px);
+}
+
+.rvm-icon-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  border-radius: 7px;
+  flex-shrink: 0;
+  transition: all 0.18s ease;
+}
+
+.rvm-icon-box.intro {
+  background: rgba(167, 139, 250, 0.14);
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  color: #a78bfa;
+}
+
+.rvm-icon-box.step1 {
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #38bdf8;
+}
+
+.rvm-icon-box.step2 {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: #10b981;
+}
+
+.rvm-icon-box.step3 {
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  color: #34d399;
+}
+
+.rvm-icon-box.step4 {
+  background: rgba(251, 191, 36, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  color: #fbbf24;
+}
+
+.rvm-icon-box.schedule {
+  background: rgba(249, 115, 22, 0.14);
+  border: 1px solid rgba(249, 115, 22, 0.3);
+  color: #f97316;
+}
+
+.rvm-icon-box.schedule-plus {
+  background: rgba(234, 179, 8, 0.14);
+  border: 1px solid rgba(234, 179, 8, 0.3);
+  color: #eab308;
+}
+
+.rvm-icon-box.verify {
+  background: rgba(236, 72, 153, 0.14);
+  border: 1px solid rgba(236, 72, 153, 0.3);
+  color: #f472b6;
+}
+
+.radar-video-menu-item:hover .rvm-icon-box {
+  transform: scale(1.06);
+  box-shadow: 0 0 10px currentColor;
+}
+
+.rvm-text-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+  flex-grow: 1;
+  min-width: 0;
+}
+
+.rvm-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f1f5f9;
+  line-height: 1.3;
+}
+
+.rvm-meta {
+  font-size: 10px;
+  color: #94a3b8;
+  line-height: 1.2;
+}
+
+.rvm-step-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rvm-step-pill.intro {
+  background: rgba(167, 139, 250, 0.12);
+  color: #c4b5fd;
+  border: 1px solid rgba(167, 139, 250, 0.25);
+}
+
+.rvm-step-pill.step1 {
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.rvm-step-pill.step2 {
+  background: rgba(16, 185, 129, 0.12);
+  color: #a7f3d0;
+  border: 1px solid rgba(16, 185, 129, 0.25);
+}
+
+.rvm-step-pill.step3 {
+  background: rgba(52, 211, 153, 0.12);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.25);
+}
+
+.rvm-step-pill.step4 {
+  background: rgba(251, 191, 36, 0.12);
+  color: #fde68a;
+  border: 1px solid rgba(251, 191, 36, 0.25);
+}
+
+.rvm-step-pill.schedule {
+  background: rgba(249, 115, 22, 0.12);
+  color: #fdba74;
+  border: 1px solid rgba(249, 115, 22, 0.25);
+}
+
+.rvm-step-pill.schedule-plus {
+  background: rgba(234, 179, 8, 0.12);
+  color: #fef08a;
+  border: 1px solid rgba(234, 179, 8, 0.25);
+}
+
+.rvm-step-pill.verify {
+  background: rgba(236, 72, 153, 0.12);
+  color: #fbcfe8;
+  border: 1px solid rgba(236, 72, 153, 0.25);
+}
+
+.radar-video-menu-item.loading {
+  background: rgba(245, 158, 11, 0.15) !important;
+  border-color: rgba(245, 158, 11, 0.4) !important;
+  cursor: wait;
+}
+.radar-video-menu-item.loading .rvm-meta {
+  color: #fbbf24 !important;
+}
+
+.radar-video-menu-item.success {
+  background: rgba(34, 197, 94, 0.18) !important;
+  border-color: rgba(34, 197, 94, 0.4) !important;
+}
+.radar-video-menu-item.success .rvm-meta {
+  color: #4ade80 !important;
+}
+
+.radar-video-menu-item.error {
+  background: rgba(239, 68, 68, 0.18) !important;
+  border-color: rgba(239, 68, 68, 0.4) !important;
+}
+.radar-video-menu-item.error .rvm-meta {
+  color: #f87171 !important;
+}
+
+
 

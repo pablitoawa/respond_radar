@@ -31,6 +31,34 @@ function updateWidgetUI() {
   const { spaceId, conversationId } = parseCurrentUrl();
   const count = Object.keys(watchedLeads).length;
 
+  // Integración nativa en la barra superior del chat activo
+  const headerActionBar = document.querySelector('[data-pendo="messages-close-conv"]')?.closest('.dls\\:flex')
+                       || document.querySelector('[data-pw="btn-mark-done"]')?.closest('.dls\\:flex')
+                       || document.querySelector('[data-pw="btn-more-actions"]')?.closest('.dls\\:flex')
+                       || document.querySelector('[data-pendo="messages-action-menu"]')?.closest('.dls\\:flex')
+                       || document.querySelector('header .dls\\:flex.dls\\:items-center.dls\\:justify-end')
+                       || document.querySelector('header .dls\\:flex:has([data-pendo*="action"])');
+
+  if (conversationId && headerActionBar) {
+    widget.classList.add('docked-in-header');
+    const moreBtn = headerActionBar.querySelector('[data-pendo="messages-action-menu"]')?.closest('button') 
+                 || headerActionBar.querySelector('[data-pw="btn-more-actions"]')?.closest('button')
+                 || headerActionBar.lastElementChild;
+
+    if (widget.parentNode !== headerActionBar || (moreBtn && widget.nextSibling !== moreBtn)) {
+      if (moreBtn && moreBtn.parentNode === headerActionBar) {
+        headerActionBar.insertBefore(widget, moreBtn);
+      } else {
+        headerActionBar.appendChild(widget);
+      }
+    }
+  } else {
+    widget.classList.remove('docked-in-header');
+    if (widget.parentNode !== document.body) {
+      document.body.appendChild(widget);
+    }
+  }
+
   if (!conversationId) {
     const iconRadio = window.RadarIcons?.render('radio', 12, 'radar-icon-pulse') || '';
     const iconSearch = window.RadarIcons?.render('search', 11) || '';
@@ -67,6 +95,7 @@ function updateWidgetUI() {
     const iconCrown = window.RadarIcons?.render('crown', 13) || '';
     const iconStop = window.RadarIcons?.render('stopCircle', 12) || '';
     const iconBotOff = window.RadarIcons?.render('botOff', 13) || '';
+    const iconUser = window.RadarIcons?.render('user', 12) || '';
 
     const currSym = (typeof planPricesConfig !== 'undefined' && planPricesConfig.currency === 'USD') ? '$' : '€';
     const priceStarter = (typeof planPricesConfig !== 'undefined' && planPricesConfig.starter !== undefined) ? planPricesConfig.starter : 29;
@@ -147,8 +176,11 @@ function updateWidgetUI() {
                   <span style="display: flex; align-items: center; gap: 7px;">${iconBotOff} <span>Apagar Bot (Bot Off)</span></span>
                   <span class="rf-tool-status stop-ai">BOT OFF</span>
                 </button>
-                <button type="button" class="rf-tool-btn rf-btn-flash" id="radar-popover-flash-btn" style="width: 100%;">
+                <button type="button" class="rf-tool-btn rf-btn-flash" id="radar-popover-flash-btn" style="width: 100%; margin-bottom: 6px;">
                   ${flashApartadorState.running ? iconStop : iconZap} <span>${flashApartadorState.running ? 'Detener Apartador Flash' : 'Auto-Apartador Flash ("King")'}</span>
+                </button>
+                <button type="button" class="rf-tool-btn" id="radar-popover-opname-btn" style="width: 100%; font-size: 11.5px; opacity: 0.9;">
+                  ${iconUser} <span>Operador: ${escapeHtml((typeof getRadarOperatorName === 'function' && getRadarOperatorName()) || 'Sin nombre')} (Cambiar)</span>
                 </button>
               </div>
             </div>
@@ -210,6 +242,13 @@ function updateWidgetUI() {
         updateWidgetUI();
         if (typeof toggleFlashApartador === 'function') toggleFlashApartador();
       });
+
+      document.getElementById('radar-popover-opname-btn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        isFollowPopoverOpen = false;
+        updateWidgetUI();
+        if (typeof showRadarOperatorNameModal === 'function') showRadarOperatorNameModal(null, true);
+      });
     }
     return;
   }
@@ -259,6 +298,7 @@ function updateWidgetUI() {
   const iconDollar = window.RadarIcons?.render('dollarSign', 13) || '';
   const iconTrash = window.RadarIcons?.render('trash', 12) || '';
   const iconBotOff = window.RadarIcons?.render('botOff', 13) || '';
+  const iconUser = window.RadarIcons?.render('user', 12) || '';
 
   widget.innerHTML = `
     <div class="radar-inpage-pill ${pillClass}">
@@ -429,6 +469,10 @@ function updateWidgetUI() {
                   <span>${iconZap} Auto-Apartador Flash ("King")</span>
                   <span class="rf-tool-status ${flashApartadorState.running ? 'on' : 'off'}">${flashApartadorState.running ? 'ACTIVO' : 'PAUSA'}</span>
                 </button>
+                <button class="rf-tool-btn" id="rf-opname-btn">
+                  <span>${iconUser} Operador: ${escapeHtml((typeof getRadarOperatorName === 'function' && getRadarOperatorName()) || 'Sin nombre')}</span>
+                  <span class="rf-tool-status off">CAMBIAR</span>
+                </button>
               </div>
             </div>
 
@@ -594,6 +638,13 @@ function updateWidgetUI() {
     isMenuOpen = false;
     updateWidgetUI();
     if (typeof toggleFlashApartador === 'function') toggleFlashApartador();
+  });
+
+  document.getElementById('rf-opname-btn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    isMenuOpen = false;
+    updateWidgetUI();
+    if (typeof showRadarOperatorNameModal === 'function') showRadarOperatorNameModal(null, true);
   });
 
   document.getElementById('rf-unwatch-btn')?.addEventListener('click', (e) => {
