@@ -113,6 +113,48 @@ chrome.storage.onChanged.addListener((changes, area) => {
       planPricesConfig = { ...planPricesConfig, ...(changes.planPricesConfig.newValue || {}) };
       if (typeof updateWidgetUI === 'function') updateWidgetUI();
     }
+    if (changes.radarOperatorName !== undefined) {
+      const nextOp = String(changes.radarOperatorName.newValue || '').trim();
+      radarOperatorName = nextOp;
+      try {
+        if (nextOp) localStorage.setItem('__radar_operator_name', nextOp);
+        else localStorage.removeItem('__radar_operator_name');
+      } catch (e) {}
+      const hudNameEl = document.getElementById('radar-hud-operator-name');
+      if (hudNameEl) hudNameEl.textContent = nextOp || 'Operador';
+      if (typeof updateWidgetUI === 'function') updateWidgetUI();
+      if (typeof updateChatListBadges === 'function') updateChatListBadges();
+    }
+    if (changes.radarApartadorMode !== undefined) {
+      const nextMode = typeof normalizeRadarApartadorMode === 'function'
+        ? normalizeRadarApartadorMode(changes.radarApartadorMode.newValue)
+        : String(changes.radarApartadorMode.newValue || 'flash');
+      radarApartadorMode = nextMode;
+      if (typeof flashApartadorState !== 'undefined') flashApartadorState.mode = nextMode;
+      try {
+        localStorage.setItem('__radar_apartador_mode', nextMode);
+        sessionStorage.setItem('__radar_apartador_mode', nextMode);
+      } catch (e) {}
+      window.dispatchEvent(new CustomEvent('RADAR_SET_APARTADOR_MODE', { detail: { mode: nextMode } }));
+      if (typeof updateWidgetUI === 'function') updateWidgetUI();
+      if (typeof renderFlashApartadorHUD === 'function' && typeof flashApartadorState !== 'undefined' && flashApartadorState.active) {
+        renderFlashApartadorHUD();
+      }
+    }
+    if (changes.radarHumanAgileSeconds !== undefined) {
+      const nextSec = typeof normalizeRadarAgileSeconds === 'function'
+        ? normalizeRadarAgileSeconds(changes.radarHumanAgileSeconds.newValue)
+        : 3.0;
+      if (typeof setRadarHumanAgileSecondsLocal === 'function') {
+        setRadarHumanAgileSecondsLocal(nextSec, false);
+      } else {
+        radarHumanAgileSeconds = nextSec;
+      }
+      if (typeof updateWidgetUI === 'function') updateWidgetUI();
+      if (typeof renderFlashApartadorHUD === 'function' && typeof flashApartadorState !== 'undefined' && flashApartadorState.active) {
+        renderFlashApartadorHUD();
+      }
+    }
   }
 });
 

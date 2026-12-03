@@ -23,6 +23,32 @@ let planPricesConfig = {
   currency: 'EUR'
 };
 let isKeyboardNavEnabled = true;
+let radarOperatorName = '';
+
+function getPopupAdvisorDisplayName() {
+  const clean = (radarOperatorName || '').trim();
+  return clean || 'Mío';
+}
+
+function updateAdvisorNameLabelsInPopup() {
+  const clean = (radarOperatorName || '').trim();
+  const tabMineLabel = document.getElementById('tab-mine-label');
+  if (tabMineLabel) tabMineLabel.innerText = clean || 'Mis Leads';
+  const opInput = document.getElementById('operator-name-input');
+  const opBadge = document.getElementById('operator-name-badge-status');
+  if (opInput && document.activeElement !== opInput) {
+    opInput.value = radarOperatorName || '';
+  }
+  if (opBadge) {
+    if (clean) {
+      opBadge.innerText = 'Registrado';
+      opBadge.className = 'status-pill-tag online';
+    } else {
+      opBadge.innerText = 'Sin registrar';
+      opBadge.className = 'status-pill-tag';
+    }
+  }
+}
 
 const MONTH_NAMES_ES = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
@@ -79,9 +105,14 @@ async function initData() {
     'widgetHidden',
     'commissionConfig',
     'planPricesConfig',
-    'keyboardNavigationEnabled'
+    'keyboardNavigationEnabled',
+    'radarOperatorName'
   ]);
   watchedLeads = data.watchedLeads || {};
+  if (typeof data.radarOperatorName === 'string') {
+    radarOperatorName = data.radarOperatorName.trim();
+  }
+  updateAdvisorNameLabelsInPopup();
   if (data.soundEnabled !== undefined) {
     isSoundEnabled = data.soundEnabled;
   }
@@ -156,10 +187,11 @@ async function detectActiveTab() {
 
   if (isAlreadyWatched) {
     const lead = watchedLeads[conversationId];
+    const advName = getPopupAdvisorDisplayName();
     if (lead.sale && lead.sale.isSold) {
-      bannerName.innerText = `👑 ${lead.name} (${lead.sale.plan})`;
+      bannerName.innerText = `👑 ${advName} · ${lead.name} (${lead.sale.plan})`;
     } else {
-      bannerName.innerText = `★ ${lead.name}`;
+      bannerName.innerText = `★ ${advName} · ${lead.name}`;
     }
     btnAdd.className = 'btn-strip-add is-watched';
     btnAdd.innerText = '✓ En Radar';
@@ -667,6 +699,8 @@ function setupViewNavigation() {
       });
       if (targetView === 'sales') {
         renderSalesCustomList();
+      } else if (targetView === 'settings') {
+        if (typeof runPopupPermissionCheck === 'function') runPopupPermissionCheck();
       }
     });
   });
@@ -882,6 +916,176 @@ async function setupSettingsTab() {
       greetingBadgeStatus.className = 'status-pill-tag';
     }
   });
+
+  setupOperatorAndPermissionsSettings();
+}
+
+let refreshPopupPermissionsUI = null;
+
+async function runPopupPermissionCheck() {
+  if (typeof refreshPopupPermissionsUI === 'function') {
+    await refreshPopupPermissionsUI();
+  }
+}
+
+function setupOperatorAndPermissionsSettings() {
+  const opInput = document.getElementById('operator-name-input');
+  const btnSaveOp = document.getElementById('btn-save-operator-name');
+  const opBadge = document.getElementById('operator-name-badge-status');
+  const fbPill = document.getElementById('perm-status-firebase');
+  const notifPill = document.getElementById('perm-status-notifications');
+  const hostPill = document.getElementById('perm-status-hosts');
+  const hintBox = document.getElementById('perm-diagnostic-hint');
+  const btnCheck = document.getElementById('btn-check-browser-permissions');
+  const btnGrant = document.getElementById('btn-grant-browser-permissions');
+  const modeBtns = document.querySelectorAll('#popup-apartador-mode-group .choice-btn');
+  const agileSecInput = document.getElementById('popup-agile-seconds-input');
+  const agileModeBtn = document.getElementById('popup-mode-human_agile');
+
+  function normalizePopupAgileSec(raw) {
+    const num = parseFloat(String(raw ?? '').replace(',', '.').trim());
+    if (!Number.isFinite(num) || num <= 0) return 3.0;
+    return Math.round(Math.min(15.0, Math.max(0.8, num)) * 10) / 10;
+  }
+  function updatePopupModeButtons(activeMode, secVal = null) {
+    const rawM = String(activeMode || 'flash').toLowerCase();
+    const clean = (rawM === 'human_agile' || rawM === 'agile' || rawM === 'human_natural' || rawM === 'natural' || rawM === 'human')
+      ? 'human_agile'
+      : 'flash';
+    modeBtns.forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-mode') === clean);
+    });
+    if (secVal !== null && secVal !== undefined) {
+      const s = normalizePopupAgileSec(secVal).toFixed(1);
+      if (agileModeBtn) agileModeBtn.textContent = `🧑 Ágil ${s}s`;
+      if (agileSecInput && document.activeElement !== agileSecInput) agileSecInput.value = s;
+    }
+  }
+  chrome.storage.local.get(['radarApartadorMode', 'radarHumanAgileSeconds'], (res) => {
+    updatePopupModeButtons(res?.radarApartadorMode || 'flash', res?.radarHumanAgileSeconds ?? 3.0);
+  });
+  modeBtns.forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const m = btn.getAttribute('data-mode') || 'flash';
+      updatePopupModeButtons(m);
+      await chrome.storage.local.set({ radarApartadorMode: m });
+    });
+  });
+  if (agileSecInput) {
+    const savePopupAgileSec = async (finalizeInput = false) => {
+      const parsed = parseFloat(String(agileSecInput.value || '').replace(',', '.').trim());
+      if (!finalizeInput && (!Number.isFinite(parsed) || parsed < 0.8 || parsed > 15)) return;
+      const cleanSec = normalizePopupAgileSec(agileSecInput.value);
+      if (finalizeInput) agileSecInput.value = cleanSec.toFixed(1);
+      if (agileModeBtn) agileModeBtn.textContent = `🧑 Ágil ${cleanSec.toFixed(1)}s`;
+      await chrome.storage.local.set({ radarHumanAgileSeconds: cleanSec });
+    };
+    agileSecInput.addEventListener('input', () => savePopupAgileSec(false));
+    agileSecInput.addEventListener('change', () => savePopupAgileSec(true));
+    agileSecInput.addEventListener('blur', () => savePopupAgileSec(true));
+  }
+
+  updateAdvisorNameLabelsInPopup();
+
+  async function saveOperatorNameFromPopup() {
+    const clean = (opInput?.value || '').trim();
+    radarOperatorName = clean;
+    await chrome.storage.local.set({ radarOperatorName: clean });
+    updateAdvisorNameLabelsInPopup();
+    detectActiveTab();
+    render();
+    if (opBadge) {
+      opBadge.innerText = '✓ Guardado';
+      opBadge.className = 'status-pill-tag online';
+      setTimeout(() => updateAdvisorNameLabelsInPopup(), 1600);
+    }
+  }
+
+  btnSaveOp?.addEventListener('click', saveOperatorNameFromPopup);
+  opInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveOperatorNameFromPopup();
+    }
+  });
+
+  function setStatusPill(el, state, text) {
+    if (!el) return;
+    el.innerText = text;
+    el.className = state === 'ok'
+      ? 'status-pill-tag online'
+      : state === 'warn'
+        ? 'status-pill-tag'
+        : 'status-pill-tag error';
+  }
+
+  refreshPopupPermissionsUI = async () => {
+    setStatusPill(fbPill, 'warn', 'Comprobando...');
+    try {
+      const report = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: 'RADAR_CHECK_BROWSER_PERMISSIONS' }, (res) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, issues: [chrome.runtime.lastError.message] });
+          } else {
+            resolve(res || { ok: false, issues: ['Sin respuesta del service worker'] });
+          }
+        });
+      });
+
+      if (report.firebaseReachable) {
+        setStatusPill(fbPill, 'ok', `Conectado (${report.firebaseLatencyMs || 0}ms)`);
+      } else {
+        setStatusPill(fbPill, 'error', `Error ${report.firebaseStatus || 'Red'}`);
+      }
+
+      if (report.notificationsReady) {
+        setStatusPill(notifPill, 'ok', 'Permitidas');
+      } else {
+        setStatusPill(notifPill, 'error', report.notificationLevel === 'denied' ? 'Bloqueadas' : 'Pendiente');
+      }
+
+      const hostsOk = !!(report.permissions?.respondHost && report.permissions?.firebaseHost);
+      setStatusPill(hostPill, hostsOk ? 'ok' : 'error', hostsOk ? 'Concedidos' : 'Restringidos');
+
+      if (hintBox) {
+        if (report.ok) {
+          hintBox.className = 'perm-diagnostic-hint hidden';
+          hintBox.innerText = '';
+        } else {
+          const extras = [];
+          if (!report.notificationsReady) {
+            extras.push('En Chrome ve a Configuración del sitio / chrome://settings/content/notifications y permite notificaciones.');
+          }
+          if (!hostsOk) {
+            extras.push('En chrome://extensions -> Detalles de RespondRadar -> "Acceso al sitio" activa "En todos los sitios".');
+          }
+          hintBox.className = 'perm-diagnostic-hint';
+          hintBox.innerText = [...(report.issues || []), ...extras].join(' ');
+        }
+      }
+    } catch (e) {
+      setStatusPill(fbPill, 'error', 'Error');
+    }
+  };
+
+  btnCheck?.addEventListener('click', () => runPopupPermissionCheck());
+
+  btnGrant?.addEventListener('click', async () => {
+    try {
+      if (chrome.permissions?.request) {
+        await chrome.permissions.request({
+          permissions: ['notifications', 'tabs'],
+          origins: ['https://app.respond.io/*', 'https://respond-radar-default-rtdb.firebaseio.com/*']
+        }).catch(() => false);
+      }
+      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        await Notification.requestPermission().catch(() => {});
+      }
+    } catch (e) {}
+    await runPopupPermissionCheck();
+  });
+
+  runPopupPermissionCheck();
 }
 
 function setupSalesPeriodFilter() {
@@ -1545,7 +1749,8 @@ function render() {
       const targetPlan = lead.sale?.plan || lead.targetPlan || 'Starter';
 
       const userIcon = window.RadarIcons?.render('user', 11) || '';
-      const ownerBadgeHtml = `<span class="badge-owner badge-owner-mine" title="Prospecto Mío">${userIcon} Mío</span>`;
+      const advName = getPopupAdvisorDisplayName();
+      const ownerBadgeHtml = `<span class="badge-owner badge-owner-mine" title="Prospecto de ${escapeHtml(advName)}">${userIcon} ${escapeHtml(advName)}</span>`;
 
       let planBadgeHtml = '';
       if (isSold) {
@@ -1967,6 +2172,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
     if (changes.commissionConfig) {
       commissionConfig = { ...commissionConfig, ...(changes.commissionConfig.newValue || {}) };
+      render();
+    }
+    if (changes.radarOperatorName !== undefined) {
+      radarOperatorName = String(changes.radarOperatorName.newValue || '').trim();
+      updateAdvisorNameLabelsInPopup();
+      detectActiveTab();
       render();
     }
   }

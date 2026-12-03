@@ -13,6 +13,9 @@
     spaceId: '384258',
     userId: '76248775',
     userName: 'Daniela Tacuri',
+    orgId: '378238',
+    timezone: 'America/Bogota',
+    teamId: 52147,
     authHeaders: {},
     endpoints: {
       assign: null,
@@ -72,11 +75,34 @@
     /\bmoya\b/i
   ];
 
+  function isSelfIdentityBridge(text) {
+    if (!text) return false;
+    const s = String(text).toLowerCase().trim();
+    const selfName = (apiSession.userName || '').toLowerCase().trim();
+    const selfFirst = selfName.split(/\s+/)[0] || '';
+    if (selfName && !selfName.includes('diego')) {
+      if (s.includes(selfName)) return true;
+      if (
+        selfFirst.length >= 4 &&
+        !selfFirst.startsWith('diego') &&
+        !selfFirst.startsWith('admin') &&
+        s.includes(selfFirst) &&
+        !(selfFirst === 'daniela' && s.includes('moya'))
+      ) {
+        return true;
+      }
+    }
+    if (!selfName || selfName.includes('daniela')) {
+      return s.includes('daniela tacuri') || (s.includes('daniela') && !s.includes('moya'));
+    }
+    return false;
+  }
+
   function isTeammateCheck(text) {
     if (!text) return false;
     const s = String(text).toLowerCase().trim();
-    // Daniela Tacuri somos nosotros (asesora activa)
-    if (s.includes('daniela tacuri') || (s.includes('daniela') && !s.includes('moya'))) return false;
+    if (isSelfIdentityBridge(s)) return false;
+    if (s.includes('daniela tacuri') || (s.includes('daniela') && !s.includes('moya'))) return true;
     if (PROTECTED_TEAMMATES_NAMES.some(tm => s.includes(tm))) return true;
     return PROTECTED_TEAMMATES_REGEX.some(re => re.test(s));
   }
@@ -220,10 +246,21 @@
       }
     }
 
-    // 2. Extraer Space ID de la URL si aparece
+    // 2. Extraer Space ID de la URL si aparece + headers orgid / timezone / botid dinámicos
     const spaceMatch = url.match(/\/space\/([^\/?#]+)/i);
     if (spaceMatch && spaceMatch[1]) {
       apiSession.spaceId = spaceMatch[1];
+    }
+    if (headers) {
+      if (headers['orgid'] && String(headers['orgid']) !== String(apiSession.orgId)) {
+        apiSession.orgId = String(headers['orgid']);
+      }
+      if (headers['timezone'] && String(headers['timezone']) !== String(apiSession.timezone)) {
+        apiSession.timezone = String(headers['timezone']);
+      }
+      if (headers['botid'] && String(headers['botid']) !== String(apiSession.spaceId)) {
+        apiSession.spaceId = String(headers['botid']);
+      }
     }
 
     // 3. Detectar ruta de Asignación de Cesionario (Assign)
@@ -248,8 +285,8 @@
       persistSession();
     }
 
-    // 4. Detectar ruta de Asumir / Takeover del Bot
-    if (lowerUrl.includes('/takeover') || lowerUrl.includes('/take-over') || lowerUrl.includes('/pause') || (body && typeof body === 'string' && (body.includes('takeover') || body.includes('take_over') || body.includes('pauseBot') || body.includes('PauseBot')))) {
+    // 4. Detectar ruta de Asumir / Takeover del Bot (NUNCA capturar /bot-status como takeover automático)
+    if (!lowerUrl.includes('bot-status') && (lowerUrl.includes('/takeover') || lowerUrl.includes('/take-over') || lowerUrl.includes('/pause') || (body && typeof body === 'string' && (body.includes('takeover') || body.includes('take_over') || body.includes('pauseBot') || body.includes('PauseBot'))))) {
       apiSession.endpoints.takeover = {
         url,
         method: method || 'POST',
@@ -268,7 +305,14 @@
       };
       if (body) {
         try {
-          apiSession.samplePayloads.sendMessage = JSON.parse(body);
+          const parsedSend = JSON.parse(body);
+          apiSession.samplePayloads.sendMessage = parsedSend;
+          if (parsedSend?.payload?.sender?.teamId) {
+            apiSession.teamId = Number(parsedSend.payload.sender.teamId) || apiSession.teamId;
+          }
+          if (parsedSend?.payload?.sender?.userId && apiSession.userId === '76248775') {
+            apiSession.userId = String(parsedSend.payload.sender.userId);
+          }
         } catch (e) { }
       }
       console.log('💬 [RespondRadar API] Endpoint de Envío de Mensaje capturado:', url);
@@ -287,8 +331,8 @@
   window.fetch = async function (resource, init) {
     const url = typeof resource === 'string' ? resource : (resource?.url || '');
 
-    // 🔇 MEJORA #5: Silenciar telemetría pesada de terceros en 0ms mientras el Auto-Apartador Flash está activo
-    if (isFlashApartadorActive && isThirdPartyTelemetryUrl(url)) {
+    // 🔇 MEJORA #5: Silenciar telemetría pesada solo en Modo Flash (en Modo Humano el navegador luce 100% normal)
+    if (isTurboApiAllowedForMode() && isThirdPartyTelemetryUrl(url)) {
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }
 
@@ -337,8 +381,8 @@
   };
 
   XMLHttpRequest.prototype.send = function (body) {
-    // 🔇 MEJORA #5: Bloquear envíos XHR de telemetría de terceros mientras el Auto-Apartador Flash está activo
-    if (isFlashApartadorActive && isThirdPartyTelemetryUrl(this.__radarUrl)) {
+    // 🔇 MEJORA #5: Bloquear envíos XHR de telemetría de terceros solo en Modo Flash
+    if (isTurboApiAllowedForMode() && isThirdPartyTelemetryUrl(this.__radarUrl)) {
       return;
     }
     try {
@@ -421,14 +465,35 @@
     }
   });
 
+  const normalizeBridgeApartadorMode = (rawMode) => {
+    const s = String(rawMode || '').toLowerCase().trim();
+    if (s === 'human_agile' || s === 'agile' || s === 'human_natural' || s === 'natural' || s === 'human') return 'human_agile';
+    return 'flash';
+  };
   let isFlashApartadorActive = false;
+  let activeApartadorMode = 'flash';
   try {
-    isFlashApartadorActive = sessionStorage.getItem('__radar_flash_active') === 'true';
+    sessionStorage.setItem('__radar_flash_active', 'false');
+    activeApartadorMode = normalizeBridgeApartadorMode(
+      sessionStorage.getItem('__radar_apartador_mode') || localStorage.getItem('__radar_apartador_mode') || 'flash'
+    );
   } catch (e) { }
+
+  function isTurboApiAllowedForMode() {
+    return isFlashApartadorActive && activeApartadorMode === 'flash';
+  }
 
   window.addEventListener('RADAR_SET_FLASH_ACTIVE', (e) => {
     isFlashApartadorActive = !!(e.detail?.active);
-    console.log(`⚡ [RespondRadar Bridge] Estado de Auto-Apartador Flash actualizado: ${isFlashApartadorActive ? 'ACTIVO' : 'INACTIVO'}`);
+    if (e.detail?.mode) activeApartadorMode = normalizeBridgeApartadorMode(e.detail.mode);
+    console.log(`⚡ [RespondRadar Bridge] Auto-Apartador actualizado: ${isFlashApartadorActive ? 'ACTIVO' : 'INACTIVO'} (Modo: ${activeApartadorMode})`);
+  });
+
+  window.addEventListener('RADAR_SET_APARTADOR_MODE', (e) => {
+    if (e.detail?.mode) {
+      activeApartadorMode = normalizeBridgeApartadorMode(e.detail.mode);
+      console.log(`🎚️ [RespondRadar Bridge] Modo de Apartador actualizado a: ${activeApartadorMode}`);
+    }
   });
 
   let activeRespondWebSocket = null;
@@ -570,6 +635,53 @@
   const preFetchedContactsMap = new Map();
   const preFetchedConvsMap = new Map();
 
+  // Limpieza periódica de cachés en RAM y locks antiguos en localStorage (estabilidad jornadas largas)
+  function pruneMapByAgeOrSize(map, maxAgeMs, maxEntries, tsExtractor = (v) => (typeof v === 'number' ? v : v?.ts || v?.timestamp || 0)) {
+    const now = Date.now();
+    for (const [k, v] of map.entries()) {
+      const ts = tsExtractor(v);
+      if (ts && (now - ts > maxAgeMs)) {
+        map.delete(k);
+      }
+    }
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function cleanupRadarBridgeMemory() {
+    try {
+      pruneMapByAgeOrSize(verifiedKingClaimTimestamps, 300000, 1200, (v) => Number(v) || 0);
+      pruneMapByAgeOrSize(freshOpenedContactsMap, 300000, 1200, (v) => Number(v?.timestamp) || 0);
+      pruneMapByAgeOrSize(teammateAssignedContactsMap, 600000, 1500, (v) => Number(v?.ts) || 0);
+      pruneMapByAgeOrSize(preFetchedContactsMap, 180000, 600, (v) => Number(v?.ts) || 0);
+      pruneMapByAgeOrSize(preFetchedConvsMap, 180000, 600, (v) => Number(v?.ts) || 0);
+      pruneMapByAgeOrSize(recentReassigns, 300000, 1000, (v) => Number(v) || 0);
+      if (processedTakeoverIds.size > 2000) {
+        const dropCount = processedTakeoverIds.size - 1200;
+        let removed = 0;
+        for (const k of processedTakeoverIds) {
+          processedTakeoverIds.delete(k);
+          removed++;
+          if (removed >= dropCount) break;
+        }
+      }
+      const now = Date.now();
+      const staleLockKeys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('__radar_king_lock_')) {
+          const ts = parseInt(localStorage.getItem(key) || '0', 10);
+          if (!ts || (now - ts > 90000)) staleLockKeys.push(key);
+        }
+      }
+      staleLockKeys.forEach(k => localStorage.removeItem(k));
+    } catch (e) { }
+  }
+  setInterval(cleanupRadarBridgeMemory, 60000);
+
   // 🛡️ Validador estricto de Lifecycle Stage:
   // En Respond.io, un lead virgen SIEMPRE tiene lifecycle vacío o "New Lead".
   // Si tiene "Process" (ej. leads de Gabriela Moya cerrados por auto-close), "Assigned", "Customer",
@@ -578,10 +690,55 @@
     if (!stageVal) return false;
     const s = String(stageVal).toLowerCase().trim();
     if (!s || s === 'null' || s === 'undefined' || s === 'none' || s === 'lead') return false;
-    if (s === 'new lead' || s === 'new_lead' || s === 'nuevo lead' || s === 'lead nuevo' || s === 'new') {
+    if (s === 'new lead' || s === 'new_lead' || s === 'nuevo lead' || s === 'lead nuevo' || s === 'new' || s === 'paid' || s.includes('paid')) {
       return false;
     }
     return true;
+  }
+
+  const KNOWN_BOT_IDS_BRIDGE = ['1073778', '76233979', '0', 'null', 'undefined', ''];
+
+  function isAiBotIdentityBridge(idVal, nameVal, objVal) {
+    const idStr = String(idVal || '').trim();
+    const nStr = String(nameVal || '').toLowerCase().trim();
+    if (KNOWN_BOT_IDS_BRIDGE.includes(idStr) || idStr.toLowerCase().startsWith('ai')) return true;
+    if (objVal && (objVal.type === 'bot' || objVal.type === 'ai_agent' || objVal.type === 'aiAgent' || objVal.role === 'bot' || objVal.isBot === true)) {
+      return true;
+    }
+    if (!nStr) return true;
+    if (isTeammateCheck(nStr) || /\b(?:diego|daniela|danny|dylan|aracely|meredith|claudia|sole|dorian|gabriela|juan|yuquita|yusabeth|nico)\b/i.test(nStr)) {
+      return false;
+    }
+    return (
+      nStr.includes('sales agent') ||
+      nStr.includes('sales_agent') ||
+      nStr.includes('ai agent') ||
+      nStr.includes('ai_agent') ||
+      nStr.includes('agente ia') ||
+      nStr.includes('agente de ia') ||
+      nStr.includes('asistente ia') ||
+      nStr.includes('unassigned') ||
+      nStr.includes('sin asignar') ||
+      nStr.includes('bot') ||
+      nStr.includes('🤑') ||
+      nStr.includes('😎') ||
+      nStr.includes('🤖') ||
+      /\b(?:sales|agent|agente|ia|ai)\b/i.test(nStr)
+    );
+  }
+
+  function triggerCapturedTakeoverApiBridge(cIdStr, spaceId) {
+    try {
+      const ep = apiSession.endpoints?.takeover;
+      if (!ep || !ep.url) return;
+      const resolvedUrl = ep.url.replace(/\/\d+(\/|$)/, `/${cIdStr}$1`);
+      originalFetch(resolvedUrl, {
+        method: ep.method || 'POST',
+        headers: getFastApiHeaders(spaceId),
+        credentials: 'include',
+        keepalive: true
+      }).catch(() => {});
+    } catch (e) {}
   }
 
   function prefetchContactAudit(cIdStr, spaceId) {
@@ -702,8 +859,8 @@
       'x-requested-with': 'XMLHttpRequest',
       ...(cachedIdToken ? { 'authorization': cachedIdToken } : {}),
       'botid': String(targetSpace),
-      'orgid': '378238',
-      'timezone': 'America/Bogota'
+      'orgid': String(apiSession.orgId || '378238'),
+      'timezone': String(apiSession.timezone || 'America/Bogota')
     };
   }
 
@@ -906,16 +1063,7 @@
         const claimedAt = anyContactId ? verifiedKingClaimTimestamps.get(anyContactId) : 0;
         if (anyContactId && claimedAt && (Date.now() - claimedAt < 15000)) {
           const myUid = String(apiSession.userId || '76248775');
-          const isBotOrUnassignedTarget =
-            !newAssigneeId ||
-            newAssigneeId === '0' ||
-            newAssigneeId === 'null' ||
-            newAssigneeId === '1073778' ||
-            newAssigneeName.includes('sales') ||
-            newAssigneeName.includes('agent') ||
-            newAssigneeName.includes('bot') ||
-            newAssigneeName.includes('unassigned') ||
-            newAssigneeName.includes('sin asignar');
+          const isBotOrUnassignedTarget = isAiBotIdentityBridge(newAssigneeId, newAssigneeName, activity.payload?.assignee || activity.contact?.assignee);
           const isOtherHumanAssignee =
             (newAssigneeId && newAssigneeId !== myUid && !isBotOrUnassignedTarget) ||
             newAssigneeId === '1073785' ||
@@ -937,7 +1085,7 @@
 
             // Comprobar si el chat está cerrado por auto-close antes de contra-atacar (solo si es el chat abierto)
             if (window.location.href.includes(anyContactId)) {
-              const openView = document.querySelector('[data-pw="conversation-view"], [class*="conversation-view"], main');
+              const openView = document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [data-pw="conversation-view"], [class*="conversation-view"]');
               const openText = (openView ? (openView.textContent || '') : '').toLowerCase();
               if (
                 openText.includes('conversation closed') ||
@@ -955,7 +1103,7 @@
               const lastRe = recentReassigns.get(`wf_${anyContactId}`) || 0;
               if (nowRe - lastRe > 120) {
                 recentReassigns.set(`wf_${anyContactId}`, nowRe);
-                console.log(`🛡️ [RespondRadar Socket Anti-Workflow 0ms] Detectada interferencia de Workflow/Bot en King ${anyContactId}. Re-afirmando a Daniela Tacuri en 0ms...`);
+                console.log(`🛡️ [RespondRadar Socket Anti-Workflow 0ms] Detectada interferencia de Workflow/Bot en King ${anyContactId}. Re-afirmando asignación en 0ms...`);
                 originalFetch(`https://app.respond.io/api/v2/contact/${anyContactId}/assign`, {
                   method: 'PUT',
                   headers: getFastApiHeaders(),
@@ -964,6 +1112,7 @@
                   keepalive: true,
                   body: getFastAssignBody(myUid)
                 }).catch(() => {});
+                triggerCapturedTakeoverApiBridge(anyContactId, apiSession.spaceId);
               }
             }
           }
@@ -1119,11 +1268,11 @@
             const hasAssigneeId = contactAssigneeId && contactAssigneeId !== '0' && contactAssigneeId !== 'null' && contactAssigneeId !== 'undefined';
             const hasAssigneeName = assigneeObjName && !assigneeObjName.includes('sin asignar') && !assigneeObjName.includes('unassigned');
             const isUnassigned = (!hasAssigneeId && !hasAssigneeName) || assigneeObjName.includes('sin asignar') || assigneeObjName.includes('unassigned');
-            const isMineAlready = (contactAssigneeId === myUserId || assigneeObjName.includes('daniela tacuri') || (assigneeObjName.includes('daniela') && !assigneeObjName.includes('moya')));
+            const isMineAlready = (contactAssigneeId === myUserId || isSelfIdentityBridge(assigneeObjName));
 
-            // Si ya es de Daniela, evitar reenviar saludo duplicado
+            // Si ya es nuestro, evitar reenviar saludo duplicado
             if (isMineAlready) {
-              console.log(`🛡️ [RespondRadar Socket] OMITIDO: Contacto ${contactId} ya está asignado a Daniela Tacuri. Evitando saludo duplicado.`);
+              console.log(`🛡️ [RespondRadar Socket] OMITIDO: Contacto ${contactId} ya está asignado a nuestra sesión (${apiSession.userName || myUserId}). Evitando saludo duplicado.`);
               return;
             }
 
@@ -1203,7 +1352,7 @@
 
             // 6.1 Si el chat actualmente abierto en pantalla corresponde a este contacto:
             if (window.location.href.includes(cIdStr)) {
-              const openView = document.querySelector('[data-pw="conversation-view"], [class*="conversation-view"], main');
+              const openView = document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [data-pw="conversation-view"], [class*="conversation-view"]');
               const openText = (openView ? (openView.textContent || '') : '').toLowerCase();
 
               // Verificar Lifecycle Stage en la cabecera del chat abierto (ej. "✅ Process")
@@ -1300,7 +1449,7 @@
             // -------------------------------------------------------------------
             // 🚀 MODO TURBO SEGURO: Auditoría Paralela Primero -> Disparo Simultáneo Asignación + Saludo
             // -------------------------------------------------------------------
-            if (isFlashApartadorActive && !processedTakeoverIds.has(cIdStr)) {
+            if (isTurboApiAllowedForMode() && !processedTakeoverIds.has(cIdStr)) {
               // 🔒 Candado Atómico Multi-Pestaña: Si otra pestaña abierta ya lo tomó, abortar de inmediato
               if (!tryAcquireCrossTabKingLock(cIdStr)) {
                 console.log(`🛡️ [RespondRadar Multi-Pestaña] Contacto ${cIdStr} (${contactName}) ya fue reclamado por otra pestaña abierta. Bloqueando saludo duplicado.`);
@@ -1350,8 +1499,8 @@
                 }
               }).catch(() => {
               });
-            } else if (!isFlashApartadorActive) {
-              // Si Turbo está inactivo, notificar al escáner DOM tradicional
+            } else if (!isTurboApiAllowedForMode()) {
+              // Si está en Modo Humano o inactivo, notificar al escáner DOM/Humano tradicional
               window.dispatchEvent(new CustomEvent('RADAR_SOCKET_KING_DETECTED', {
                 detail: { contactId, name: contactName, text: rawText, contactChannelId, channel }
               }));
@@ -1383,6 +1532,8 @@
 
     let dynamicChannelId = contactChannelId;
     let resolvedContactName = name || `Lead #${cIdStr}`;
+    let cAssigneeId = '';
+    let isBot = false;
 
     // 🛡️ PASO 1 (AUDITORÍA ULTRA-RÁPIDA ANTES DE TOCAR EL CHAT):
     // 1. Leemos primero GET /contact (que ya viene pre-cargado en RAM desde "Conversation opened" / clic en anuncio, o tarda ~250ms solo).
@@ -1392,7 +1543,7 @@
     try {
       const contactData = await prefetchContactAudit(cIdStr, targetSpace);
 
-      const KNOWN_BOT_IDS = ['1073778', '0', 'null', 'undefined', ''];
+      const KNOWN_BOT_IDS = KNOWN_BOT_IDS_BRIDGE;
 
       // Si no se pudo obtener contactData, abortar por seguridad (fail-closed)
       if (!contactData) {
@@ -1433,7 +1584,7 @@
       }
 
       const assigneeObj = contactData.assignee || {};
-      const cAssigneeId = String(contactData.assigneeUserId || assigneeObj.id || contactData.assigneeId || '');
+      cAssigneeId = String(contactData.assigneeUserId || assigneeObj.id || contactData.assigneeId || '');
       const cAssigneeName = [
         assigneeObj.displayName || '',
         assigneeObj.name || '',
@@ -1483,23 +1634,15 @@
         return { ok: false, error: `Pertenece a compañero ${tm}`, isClosedLead: true, name: resolvedContactName };
       }
 
-      // 🔒 4. Ya está asignado a Daniela Tacuri
-      const isMineAlready = (cAssigneeId === String(userId) || cAssigneeName.includes('daniela tacuri') || (cAssigneeName.includes('daniela') && !cAssigneeName.includes('moya')));
+      // 🔒 4. Ya está asignado al asesor activo
+      const isMineAlready = (cAssigneeId === String(userId) || isSelfIdentityBridge(cAssigneeName));
       if (isMineAlready) {
-        console.log(`🛡️ [RespondRadar API Turbo] Contacto ${cIdStr} ya está asignado a Daniela Tacuri. Evitando envío repetido.`);
+        console.log(`🛡️ [RespondRadar API Turbo] Contacto ${cIdStr} ya está asignado a ${apiSession.userName || userId}. Evitando envío repetido.`);
         return { ok: true, alreadyMine: true, name: resolvedContactName };
       }
 
-      // 🔒 5. Identificar si es un Bot / Sales Agent / Sin Asignar
-      const isBot = (
-        KNOWN_BOT_IDS.includes(cAssigneeId) ||
-        cAssigneeName.includes('sales agent') ||
-        cAssigneeName.includes('sales_agent') ||
-        cAssigneeName.includes('bot') ||
-        assigneeObj.type === 'bot' ||
-        assigneeObj.role === 'bot' ||
-        assigneeObj.isBot === true
-      );
+      // 🔒 5. Identificar si es un Bot / Sales Agent / Agente IA / Sin Asignar
+      isBot = isAiBotIdentityBridge(cAssigneeId, cAssigneeName, assigneeObj);
 
       if (cAssigneeId && !KNOWN_BOT_IDS.includes(cAssigneeId) && cAssigneeId !== String(userId) && !isBot) {
         console.warn(`🛡️ [RespondRadar API Turbo] BLOQUEADO: Contacto ${cIdStr} asignado a asesor humano ajeno (ID: ${cAssigneeId}, Nombre: "${cAssigneeName}"). ¡INTACTO!`);
@@ -1588,13 +1731,13 @@
               return { ok: false, error: `Conversación asignada a compañero ${cvName}`, isClosedLead: true, name: resolvedContactName };
             }
             if (cvId && !KNOWN_BOT_IDS.includes(cvId) && cvId !== String(userId)) {
-              if (!cvName.includes('sales agent') && !cvName.includes('sales_agent') && !cvName.includes('bot')) {
+              if (!isAiBotIdentityBridge(cvId, cvName, cvAssignee)) {
                 console.warn(`🛡️ [RespondRadar API Turbo] BLOQUEADO: Conversación de "${resolvedContactName}" (${cIdStr}) asignada a asesor ${cvName || cvId}. ¡INTACTO!`);
                 return { ok: false, error: `Conversación asignada a asesor ${cvName || cvId}`, isClosedLead: true, name: resolvedContactName };
               }
             }
-            if (cv.lastMessage?.traffic === 'outgoing' || (cv.messageCount && cv.messageCount > 2)) {
-              if (!cv.lastMessage?.sender?.isBot && !cvName.includes('sales agent')) {
+            if (cv.lastMessage?.traffic === 'outgoing' || (cv.messageCount && cv.messageCount > 4)) {
+              if (!cv.lastMessage?.sender?.isBot && !isAiBotIdentityBridge(cvId, cvName, cvAssignee)) {
                 console.warn(`🛡️ [RespondRadar API Turbo] BLOQUEADO: Conversación de "${resolvedContactName}" (${cIdStr}) ya tiene respuestas salientes de asesor. ¡INTACTO!`);
                 return { ok: false, error: 'Conversación ya atendida por asesor', isClosedLead: true, name: resolvedContactName };
               }
@@ -1605,7 +1748,7 @@
 
       // 🔒 9. Comprobar si el chat actualmente abierto en pantalla corresponde a este contacto y tiene historial, Lifecycle Process o pertenece a compañero
       if (window.location.href.includes(cIdStr)) {
-        const openView = document.querySelector('[data-pw="conversation-view"], [class*="conversation-view"], main');
+        const openView = document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [data-pw="conversation-view"], [class*="conversation-view"]');
         const openText = (openView ? (openView.textContent || '') : '').toLowerCase();
         if (
           openText.includes('assigned to meredith') ||
@@ -1650,6 +1793,11 @@
       body: assignBodyStr
     }).then(r => r.ok).catch(() => false);
 
+    // Si estaba en manos de la IA/Bot, disparar endpoint takeover capturado si existe (SIN desactivar botStatus del contacto)
+    if (isBot && cAssigneeId && cAssigneeId !== '0' && cAssigneeId !== 'null') {
+      triggerCapturedTakeoverApiBridge(cIdStr, targetSpace);
+    }
+
     // 2. Endpoint B: POST /messaging/ajax/message/send (Disparo simultáneo en el mismo milisegundo con priority: 'high')
     let sendDispatched = false;
     let sendPromise = null;
@@ -1675,7 +1823,7 @@
             source: 'user',
             type: 'message',
             userId: userId,
-            teamId: 52147
+            teamId: Number(apiSession.teamId || 52147)
           },
           replyTo: null,
           limit: 1000,
@@ -1732,7 +1880,7 @@
 
           // Comprobar que no sea un chat cerrado ni asignado a compañero en pantalla (solo toca DOM si es el chat abierto)
           if (window.location.href.includes(cIdStr)) {
-            const openView = document.querySelector('[data-pw="conversation-view"], [class*="conversation-view"], main');
+            const openView = document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [data-pw="conversation-view"], [class*="conversation-view"]');
             const openText = (openView ? (openView.textContent || '') : '').toLowerCase();
             if (
               openText.includes('conversation closed') ||
@@ -1789,7 +1937,7 @@
     window.dispatchEvent(new CustomEvent('RADAR_API_TAKEOVER_RESULT', { detail: result }));
   });
 
-  // Forzar re-asignación manual para un chat específico desde la lista (100% LIMPIO, SIN TOCAR BOT-STATUS)
+  // Forzar re-asignación y escudo anti-IA seguro para un chat reclamado
   window.addEventListener('RADAR_FORCE_REASSIGN', async (e) => {
     const detail = e.detail || {};
     const conversationId = detail.conversationId;
@@ -1797,28 +1945,18 @@
 
     const cIdStr = String(conversationId);
     const lastReassign = recentReassigns.get(cIdStr) || 0;
-    if (Date.now() - lastReassign < 2000) {
-      return; // Debounce de 2 segundos para evitar ráfagas
+    if (Date.now() - lastReassign < 1500) {
+      return; // Debounce para evitar ráfagas
     }
     recentReassigns.set(cIdStr, Date.now());
 
     const targetSpace = detail.spaceId || apiSession.spaceId || '384258';
-    const token = apiSession.token || (localStorage.getItem('ID_TOKEN') ? `Bearer ${localStorage.getItem('ID_TOKEN')}` : null);
     const userId = Number(apiSession.userId || '76248775');
-
-    const headers = {
-      'content-type': 'application/json',
-      'accept': 'application/json, text/plain, */*',
-      'x-requested-with': 'XMLHttpRequest',
-      ...(token ? { 'authorization': token } : {}),
-      'botid': String(targetSpace),
-      'orgid': '378238',
-      'timezone': 'America/Bogota'
-    };
+    const headers = getFastApiHeaders(targetSpace);
 
     const openAssignContainer = document.querySelector('[data-pendo="messages-assignment"]');
     const openAssignText = (openAssignContainer?.innerText || '').toLowerCase().trim();
-    if (openAssignText) {
+    if (openAssignText && window.location.href.includes(cIdStr)) {
       if (
         openAssignText.includes('diego tacuri') ||
         openAssignText.includes('dutandiego') ||
@@ -1833,34 +1971,87 @@
       }
     }
 
-    console.log(`⚡ [RespondRadar] Re-asignando chat ${cIdStr} limpiamente a Daniela Tacuri (sin bot-status)...`);
+    verifiedKingClaimTimestamps.set(cIdStr, Date.now());
 
-    const pAssign = originalFetch(`https://app.respond.io/api/v2/contact/${cIdStr}/assign`, {
-      method: 'PUT',
-      headers,
-      credentials: 'include',
-      body: JSON.stringify({ assigneeUserId: userId })
-    }).then(r => r.ok).catch(() => false);
+    async function inspectContactAndReassertAgainstAi(forceImmediatePut = false) {
+      if (!verifiedKingClaimTimestamps.has(cIdStr)) return { stop: true };
+      let currentAssigneeId = '';
+      let currentAssigneeName = '';
+      let currentAssigneeObj = {};
+      let stolenByHuman = false;
+      try {
+        const res = await originalFetch(`https://app.respond.io/api/v2/contact/${cIdStr}`, {
+          method: 'GET',
+          headers,
+          credentials: 'include'
+        });
+        if (res && res.ok) {
+          const cData = await res.json();
+          const aObj = cData?.assignee || {};
+          currentAssigneeObj = aObj;
+          currentAssigneeId = String(cData?.assigneeUserId || aObj.id || cData?.assigneeId || '');
+          currentAssigneeName = [
+            aObj.displayName || '',
+            aObj.name || '',
+            aObj.firstName || '',
+            aObj.lastName || '',
+            cData?.assigneeName || ''
+          ].join(' ').toLowerCase().trim();
 
-    const aOk = await pAssign;
-    console.log(`✅ [RespondRadar] Resultado re-asignación chat ${cIdStr}: Asignado=${aOk}`);
+          const assignedToOtherHuman = Boolean(
+            (currentAssigneeId && currentAssigneeId !== String(userId) && !isAiBotIdentityBridge(currentAssigneeId, currentAssigneeName, aObj)) ||
+            currentAssigneeId === '1073785' ||
+            isTeammateCheck(currentAssigneeName) ||
+            (currentAssigneeId !== String(userId) && currentAssigneeName.includes('daniela'))
+          );
+          if (assignedToOtherHuman) {
+            stolenByHuman = true;
+          }
+        }
+      } catch (e) { }
 
-    // Bloqueo Anti-Workflow Seguro: 1 ola única de refuerzo a los +1500ms para asegurar
-    function scheduleAntiWorkflowLock(delayMs, waveNum) {
+      if (stolenByHuman) {
+        console.warn(`🛡️ [RespondRadar Anti-IA] Chat ${cIdStr} tomado por humano (${currentAssigneeName || currentAssigneeId}). Deteniendo guardián.`);
+        verifiedKingClaimTimestamps.delete(cIdStr);
+        return { stop: true, assigned: false };
+      }
+
+      const alreadyMine = currentAssigneeId === String(userId);
+      if (alreadyMine && !forceImmediatePut) {
+        return { stop: false, assigned: true };
+      }
+
+      const isBotHeld = Boolean(currentAssigneeId && currentAssigneeId !== String(userId) && isAiBotIdentityBridge(currentAssigneeId, currentAssigneeName, currentAssigneeObj));
+      const putOk = await originalFetch(`https://app.respond.io/api/v2/contact/${cIdStr}/assign`, {
+        method: 'PUT',
+        headers,
+        credentials: 'include',
+        body: getFastAssignBody(userId)
+      }).then(r => r.ok).catch(() => false);
+
+      if (isBotHeld) {
+        triggerCapturedTakeoverApiBridge(cIdStr, targetSpace);
+        if (window.location.href.includes(cIdStr)) {
+          window.dispatchEvent(new CustomEvent('RADAR_CLICK_TAKEOVER_MAIN'));
+        }
+      }
+      return { stop: false, assigned: putOk };
+    }
+
+    let aOk = true;
+    if (!detail.antiAiGuardOnly) {
+      const firstCheck = await inspectContactAndReassertAgainstAi(true);
+      aOk = Boolean(firstCheck?.assigned);
+    }
+
+    for (const delayMs of [1100, 2600, 5200]) {
       setTimeout(async () => {
         try {
-          console.log(`🛡️ [RespondRadar Lock] Ola #${waveNum} (+${delayMs}ms): Re-afirmando asignación de Daniela Tacuri en ${cIdStr}...`);
-          originalFetch(`https://app.respond.io/api/v2/contact/${cIdStr}/assign`, {
-            method: 'PUT',
-            headers,
-            credentials: 'include',
-            body: JSON.stringify({ assigneeUserId: userId })
-          }).catch(() => { });
+          if (!verifiedKingClaimTimestamps.has(cIdStr)) return;
+          await inspectContactAndReassertAgainstAi(false);
         } catch (e) { }
       }, delayMs);
     }
-
-    scheduleAntiWorkflowLock(1500, 2);
 
     window.dispatchEvent(new CustomEvent('RADAR_FORCE_REASSIGN_RESULT', {
       detail: { conversationId: cIdStr, success: aOk, assigned: aOk }
@@ -1875,28 +2066,122 @@
   // -------------------------------------------------------------------------
   // Manipulación Directa de Quill y Envío en MAIN World
   // -------------------------------------------------------------------------
+  const findMainComposerQlContainer = () => {
+    const exactPendo = document.querySelector('[data-pendo="messages-composer-input"] .ql-container');
+    if (exactPendo) return exactPendo;
+    const isValidComposerContainer = (c) => {
+      if (!c || c.closest('#respond-radar-widget, #radar-flash-hud, [class*="comment"], [data-pendo*="comment"]')) return false;
+      const ed = c.querySelector('.ql-editor');
+      const ph = (ed?.getAttribute('data-placeholder') || c.getAttribute('data-placeholder') || '').toLowerCase();
+      return !ph.includes('@');
+    };
+    const allContainers = Array.from(document.querySelectorAll('.respond-text-area.ql-container, .ql-container'));
+    return allContainers.find(isValidComposerContainer) || document.querySelector('.ql-container');
+  };
+
+  const applyQuillTextMainWorld = (text) => {
+    const qlContainer = findMainComposerQlContainer();
+    const quill = qlContainer?.__quill || (typeof window !== 'undefined' && window.Quill?.find ? window.Quill.find(qlContainer) : null);
+    const ed = qlContainer?.querySelector?.('.ql-editor') || quill?.root || document.querySelector('[data-pendo="messages-composer-input"] .ql-editor');
+    const normMain = (v) => String(v || '').replace(/\u200B/g, '').replace(/\s+/g, ' ').trim();
+    const expectedPref = normMain(text).slice(0, 16).toLowerCase();
+    const editorHasExpectedText = () => {
+      if (!ed) return false;
+      const cur = normMain(ed.innerText || ed.textContent || '').toLowerCase();
+      return expectedPref ? cur.includes(expectedPref) : cur.length > 0;
+    };
+    const isSendBtnDisabledInVue = () => {
+      const sb = document.querySelector('button[data-pendo="messages-message-composer-send"], [data-pendo="messages-message-composer-send"]');
+      return !sb || sb.disabled === true || sb.hasAttribute?.('disabled') || sb.getAttribute?.('data-disabled') === 'true';
+    };
+
+    if (ed?.dataset) ed.dataset.radarVueSync = '0';
+
+    let usedQuill = false;
+    if (quill) {
+      usedQuill = true;
+      try { quill.focus(); } catch (e0) {}
+      try {
+        quill.setText(text, 'user');
+        quill.setSelection(text.length, 0, 'user');
+      } catch (e1) {
+        quill.setText(text);
+        quill.setSelection(text.length, 0);
+      }
+      if (ed) {
+        try { ed.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text })); } catch (e2) {}
+        try { ed.dispatchEvent(new Event('input', { bubbles: true, composed: true })); } catch (e3) {}
+        try { ed.dispatchEvent(new Event('change', { bubbles: true, composed: true })); } catch (e4) {}
+      }
+    }
+
+    // Si Quill no estaba expuesto o Vue mantuvo el botón Send deshabilitado, ejecutar inserción nativa en MAIN world
+    if (ed && (!usedQuill || !editorHasExpectedText() || isSendBtnDisabledInVue())) {
+      try {
+        if (typeof ed.focus === 'function') ed.focus();
+        const sel = window.getSelection?.();
+        if (sel && document.createRange) {
+          const range = document.createRange();
+          range.selectNodeContents(ed);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        let okExec = false;
+        try { okExec = Boolean(document.execCommand?.('insertText', false, text)); } catch (e5) {}
+        if (!okExec || !editorHasExpectedText()) {
+          let p = ed.querySelector?.('p');
+          if (!p && document.createElement) {
+            p = document.createElement('p');
+            ed.appendChild?.(p);
+          }
+          if (p) p.textContent = text;
+          ed.classList?.remove?.('ql-blank');
+        }
+        try {
+          ed.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: text }));
+          ed.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: text }));
+        } catch (e6) {}
+        try { ed.dispatchEvent(new Event('input', { bubbles: true, composed: true })); } catch (e7) {}
+        try { ed.dispatchEvent(new Event('change', { bubbles: true, composed: true })); } catch (e8) {}
+      } catch (e9) {}
+    }
+
+    if (ed?.dataset && editorHasExpectedText() && !isSendBtnDisabledInVue()) {
+      ed.dataset.radarVueSync = '1';
+    }
+    return usedQuill || editorHasExpectedText();
+  };
+
   window.addEventListener('RADAR_PAGE_INSERT_TEXT', (e) => {
     try {
       const text = e.detail?.text;
       if (!text) return;
-      const qlContainer = document.querySelector('.ql-container');
-      const quill = qlContainer?.__quill;
-      if (quill) {
-        quill.focus();
-        quill.setText(text);
-        quill.setSelection(text.length, 0);
+      if (applyQuillTextMainWorld(text)) {
         console.log('⚡ [RespondRadar Bridge] Texto inyectado con éxito en __quill (MAIN world).');
       }
       const sendBtn = document.querySelector('button[data-pendo="messages-message-composer-send"], [data-pendo="messages-message-composer-send"]');
-      if (sendBtn) {
+      if (sendBtn && sendBtn.getAttribute?.('data-disabled') !== 'true') {
         sendBtn.removeAttribute('disabled');
-        sendBtn.setAttribute('data-disabled', 'false');
         sendBtn.disabled = false;
         sendBtn.style.pointerEvents = 'auto';
       }
     } catch (err) {
       console.warn('⚠️ [RespondRadar Bridge] Error inyectando texto en Quill:', err);
     }
+  });
+
+  window.addEventListener('RADAR_PAGE_PRESS_ENTER', () => {
+    try {
+      const qlContainer = findMainComposerQlContainer();
+      const ed = qlContainer?.querySelector?.('.ql-editor') || document.querySelector('[data-pendo="messages-composer-input"] .ql-editor');
+      if (ed) {
+        ed.focus?.();
+        const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+        ed.dispatchEvent(new KeyboardEvent('keydown', opts));
+        ed.dispatchEvent(new KeyboardEvent('keypress', opts));
+        ed.dispatchEvent(new KeyboardEvent('keyup', opts));
+      }
+    } catch (e) {}
   });
 
   window.addEventListener('RADAR_PAGE_CLICK_SEND', () => {
@@ -1919,12 +2204,7 @@
   window.addEventListener('RADAR_TURBO_DISPATCH_GREETING', (e) => {
     try {
       const text = e.detail?.text || currentFlashGreeting || DEFAULT_FLASH_GREETING;
-      const qlContainer = document.querySelector('.ql-container');
-      const quill = qlContainer?.__quill;
-      if (quill) {
-        quill.focus();
-        quill.setText(text);
-        quill.setSelection(text.length, 0);
+      if (applyQuillTextMainWorld(text)) {
         console.log('⚡ [RespondRadar Turbo] Texto inyectado instantáneamente en __quill (0 ms).');
       }
       const sendBtn = document.querySelector('button[data-pendo="messages-message-composer-send"], [data-pendo="messages-message-composer-send"]');
@@ -1944,14 +2224,25 @@
   // Disparo nativo de clic en Takeover desde el contexto MAIN de la página
   window.addEventListener('RADAR_CLICK_TAKEOVER_MAIN', () => {
     try {
-      // 1. Coincidencia directa por selectores de atributos o texto
+      const isIgnoredEl = (el) => Boolean(
+        !el ||
+        el.closest('#respond-radar-widget, #radar-flash-hud, #radar-live-turn-pill, [data-pendo*="ai-assist"]')
+      );
+      const isVisEl = (el) => {
+        if (typeof el.getBoundingClientRect !== 'function') return true;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+
+      // 1. Coincidencia directa por selectores de atributos o texto visible
       const directCandidates = Array.from(document.querySelectorAll(
-        'button, [role="button"], a.v-btn, a[class*="btn"], [data-pw*="takeover"], [data-testid*="takeover"], [data-pendo*="takeover"]'
+        'button, [role="button"], a.v-btn, a[class*="btn"], [data-pw*="takeover"], [data-pw*="asumir"], [data-testid*="takeover"], [data-pendo*="takeover"]'
       ));
 
       for (const el of directCandidates) {
-        if (el.closest('#respond-radar-widget, #radar-flash-hud')) continue;
+        if (isIgnoredEl(el) || !isVisEl(el)) continue;
         const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (t === 'asistente ia' || t === 'ai assist' || t.includes('asistente de escritura')) continue;
         if (
           t === 'takeover' ||
           t === 'asumir' ||
@@ -1959,6 +2250,11 @@
           t.includes('takeover') ||
           t.includes('asumir') ||
           t.includes('tomar control') ||
+          t.includes('tomar el control') ||
+          t.includes('hacerse cargo') ||
+          t.includes('intervenir') ||
+          t.includes('detener ia') ||
+          t.includes('pausar ia') ||
           t.includes('stop workflow') ||
           t.includes('detener flujo')
         ) {
@@ -1971,13 +2267,40 @@
         }
       }
 
-      // 2. Coincidencia dentro de banners de Sales Agent o Workflows
-      const banners = Array.from(document.querySelectorAll('[class*="banner"], [class*="alert"], [class*="callout"], div[role="alert"]'));
+      // 2. Coincidencia dentro de banners de Sales Agent, Agente IA o Workflows
+      const banners = Array.from(document.querySelectorAll('[class*="banner"], [class*="alert"], [class*="callout"], div[role="alert"], [class*="handling"]'));
       for (const b of banners) {
-        if (b.closest('#respond-radar-widget, #radar-flash-hud')) continue;
+        if (isIgnoredEl(b) || !isVisEl(b)) continue;
         const bText = (b.innerText || '').toLowerCase();
-        if (bText.includes('sales agent') || bText.includes('sales is typing') || bText.includes('workflow') || bText.includes('handling')) {
-          const actionBtn = b.querySelector('button, [role="button"], a');
+        if (
+          bText.includes('sales agent') ||
+          bText.includes('sales is typing') ||
+          bText.includes('sales está escribiendo') ||
+          bText.includes('ai agent') ||
+          bText.includes('agente ia') ||
+          bText.includes('agente de ia') ||
+          bText.includes('workflow') ||
+          bText.includes('flujo de trabajo') ||
+          bText.includes('handling') ||
+          bText.includes('gestionando')
+        ) {
+          const actionButtons = Array.from(b.querySelectorAll('button, [role="button"], a'));
+          const actionBtn = actionButtons.find(ab => {
+            if (isIgnoredEl(ab) || !isVisEl(ab)) return false;
+            const abt = (ab.innerText || ab.textContent || ab.getAttribute('aria-label') || '').toLowerCase();
+            if (!abt || abt.includes('desactivar')) return false;
+            return (
+              abt.includes('asumir') ||
+              abt.includes('take') ||
+              abt.includes('control') ||
+              abt.includes('cargo') ||
+              abt.includes('intervenir') ||
+              abt.includes('stop') ||
+              abt.includes('detener') ||
+              abt.includes('pausar') ||
+              abt.includes('responder')
+            );
+          });
           if (actionBtn) {
             actionBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
             actionBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
@@ -2008,8 +2331,8 @@
       'x-requested-with': 'XMLHttpRequest',
       ...(token ? { 'authorization': token } : {}),
       'botid': String(targetSpace),
-      'orgid': '378238',
-      'timezone': 'America/Bogota'
+      'orgid': String(apiSession.orgId || '378238'),
+      'timezone': String(apiSession.timezone || 'America/Bogota')
     };
 
     const targetVal = Boolean(botStatus);

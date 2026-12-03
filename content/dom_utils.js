@@ -549,6 +549,10 @@ function findActiveScrollContainer() {
 
 // Encontrar el contenedor con scroll activo de la conversación central
 function findChatScrollContainer() {
+  // 0. Selector directo oficial de Respond.io (respond_dump_live.html): excluye sidebar y lista izquierda
+  const directThreadScroll = document.querySelector('[data-pw="messages-thread-scroll"]');
+  if (directThreadScroll) return directThreadScroll;
+
   const centerMessageCandidates = Array.from(document.querySelectorAll('[id^="message-item-"], [class*="message-item"], [data-pw*="message-item"], [class*="chat-message"]'))
     .filter(el => {
       const r = el.getBoundingClientRect();
@@ -600,21 +604,223 @@ function findChatScrollContainer() {
 }
 
 // -------------------------------------------------------------------------
-// Manipulación del Editor de Texto (Composer) y Botón de Enviar
+// Resolución de Identidad Propia de la Sesión Respond.io + Editor / Composer
 // -------------------------------------------------------------------------
+
+function decodeDomJwtPayloadSafe(tokenStr) {
+  try {
+    const raw = String(tokenStr || '').replace(/^"|"$/g, '').trim();
+    const parts = raw.split('.');
+    if (parts.length < 2 || !parts[1]) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    if (typeof atob !== 'function') return null;
+    const bin = atob(pad);
+    let jsonStr = bin;
+    try {
+      if (typeof TextDecoder === 'function') {
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        jsonStr = new TextDecoder('utf-8').decode(bytes);
+      }
+    } catch (e2) {}
+    const parsed = JSON.parse(jsonStr);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function doesDomSelfCandidateMatch(fullLower, candidateRaw) {
+  if (typeof doesTextMatchSelfCandidate === 'function') {
+    return doesTextMatchSelfCandidate(fullLower, candidateRaw);
+  }
+  const s = String(fullLower || '').toLowerCase().trim();
+  const cand = String(candidateRaw || '').toLowerCase().trim();
+  if (!s || cand.length < 3 || cand.includes('diego')) return false;
+  if (s.includes(cand)) return true;
+  const first = cand.split(/\s+/)[0] || '';
+  if (
+    first.length >= 4 &&
+    !first.startsWith('diego') &&
+    !first.startsWith('admin') &&
+    !(first === 'daniela' && s.includes('moya')) &&
+    s.includes(first)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveDomSelfIdentity() {
+  if (typeof getRespondSelfIdentity === 'function') {
+    return getRespondSelfIdentity();
+  }
+  const verifiedSeatList = [];
+  const verifiedSeatSeen = new Set();
+  const addVerifiedSeat = (raw) => {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    const lower = clean.toLowerCase();
+    if (!lower || lower.length < 3 || lower.includes('diego')) return;
+    if (verifiedSeatSeen.has(lower)) return;
+    verifiedSeatSeen.add(lower);
+    verifiedSeatList.push({ raw: clean, lower });
+  };
+
+  let detectedUserId = '';
+  try {
+    if (typeof window !== 'undefined') {
+      if (window.__radarSessionUserId) detectedUserId = String(window.__radarSessionUserId);
+      if (window.__radarSessionUserName) addVerifiedSeat(window.__radarSessionUserName);
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof apiSessionState === 'object' && apiSessionState && apiSessionState.lastUpdated > 0) {
+      if (apiSessionState.userName) addVerifiedSeat(apiSessionState.userName);
+      if (!detectedUserId && apiSessionState.userId && apiSessionState.userId !== '76248775') {
+        detectedUserId = String(apiSessionState.userId);
+      }
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      const rawSess = sessionStorage.getItem('__radar_api_session');
+      if (rawSess) {
+        const parsed = JSON.parse(rawSess);
+        if (parsed && parsed.userName) addVerifiedSeat(parsed.userName);
+        if (!detectedUserId && parsed && parsed.userId) detectedUserId = String(parsed.userId);
+      }
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      const rawTraits = localStorage.getItem('ajs_user_traits');
+      if (rawTraits) {
+        const traits = JSON.parse(rawTraits);
+        if (traits && typeof traits === 'object') {
+          addVerifiedSeat(traits.name || traits.fullName);
+          if (traits.firstName || traits.lastName) {
+            addVerifiedSeat([traits.firstName, traits.lastName].filter(Boolean).join(' '));
+          }
+          if (!detectedUserId && (traits.id || traits.userId)) detectedUserId = String(traits.id || traits.userId);
+        }
+      }
+      const rawIdToken = localStorage.getItem('ID_TOKEN');
+      if (rawIdToken) {
+        const payload = decodeDomJwtPayloadSafe(rawIdToken);
+        if (payload) {
+          addVerifiedSeat(payload.name);
+          if (payload.given_name || payload.family_name) {
+            addVerifiedSeat([payload.given_name, payload.family_name].filter(Boolean).join(' '));
+          }
+          if (!detectedUserId && (payload.sub || payload.userId || payload.user_id)) {
+            detectedUserId = String(payload.userId || payload.user_id || payload.sub);
+          }
+        }
+      }
+    }
+  } catch (e) {}
+
+  const seatList = [...verifiedSeatList];
+  if (verifiedSeatList.length === 0) {
+    try {
+      const claimed = typeof window !== 'undefined' ? String(window.__radarLastSelfAssignedLabel || '').replace(/\s+/g, ' ').trim() : '';
+      const claimedLower = claimed.toLowerCase();
+      const isProt = typeof isStaticProtectedTeammateLabel === 'function' ? isStaticProtectedTeammateLabel(claimedLower) : false;
+      if (claimedLower.length >= 3 && !claimedLower.includes('diego') && !isProt) {
+        seatList.push({ raw: claimed, lower: claimedLower });
+      }
+    } catch (e) {}
+  }
+
+  let opRaw = '';
+  try {
+    opRaw = String(
+      (typeof radarOperatorName === 'string' && radarOperatorName) ||
+      (typeof localStorage !== 'undefined' && localStorage && localStorage.getItem('__radar_operator_name')) ||
+      ''
+    ).replace(/\s+/g, ' ').trim();
+  } catch (e) {}
+  const opLower = opRaw.toLowerCase();
+
+  const seatNames = seatList.map(x => x.lower);
+  const allSelfSet = new Set(seatNames);
+  if (opLower.length >= 3 && !opLower.includes('diego')) {
+    allSelfSet.add(opLower);
+  }
+  const seatName = seatList[0]?.raw || '';
+  const isCustomRespondSeat = seatNames.length > 0 && !seatNames.some(n => n.includes('daniela'));
+
+  return {
+    primaryName: seatName || opRaw,
+    seatName,
+    seatNames,
+    operatorName: opRaw,
+    allSelfNames: Array.from(allSelfSet),
+    userId: detectedUserId,
+    isCustomRespondSeat
+  };
+}
+
+function rememberDomSelfAssignedLabel(rawLabel) {
+  try {
+    const clean = String(rawLabel || '').replace(/\s+/g, ' ').trim();
+    const lower = clean.toLowerCase();
+    if (!clean || lower.length < 3) return '';
+    if (
+      lower.includes('diego') ||
+      lower.includes('asignar') ||
+      lower.includes('unassigned') ||
+      lower.includes('sin asignar') ||
+      lower.includes('assign') ||
+      isKnownAiAgentLabelOrAttr(lower)
+    ) {
+      return '';
+    }
+    const isProtected = typeof isStaticProtectedTeammateLabel === 'function'
+      ? isStaticProtectedTeammateLabel(lower)
+      : (typeof TEAMMATE_NAMES !== 'undefined' && TEAMMATE_NAMES.some(n => lower.includes(n))) ||
+        (typeof TEAMMATE_SHORT_REGEX !== 'undefined' && TEAMMATE_SHORT_REGEX.some(re => re.test(lower)));
+    if (isProtected) return '';
+    const identity = resolveDomSelfIdentity();
+    if (identity.isCustomRespondSeat && lower.includes('daniela') && !lower.includes('moya')) {
+      return '';
+    }
+    if (typeof window !== 'undefined') {
+      window.__radarLastSelfAssignedLabel = clean;
+    }
+    return clean;
+  } catch (e) {
+    return '';
+  }
+}
 
 // Localizar el editor de texto de mensajes de Respond.io con máxima robustez
 function findChatComposer() {
+  const isExcludedComposerEl = (el) => {
+    if (!el) return true;
+    if (el.closest('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud, #radar-sales-suggestion-box')) return true;
+    if (el.closest('[class*="comment"], [data-pendo*="comment"]')) return true;
+    const ph = (el.getAttribute('data-placeholder') || el.getAttribute('placeholder') || '').toLowerCase();
+    if (ph.includes('@')) return true;
+    return false;
+  };
+
   // 1. Selector directo 100% verificado en el DOM de Respond.io (respond_dump.html)
   const exactPendo = document.querySelector('[data-pendo="messages-composer-input"] .ql-editor[contenteditable="true"], [data-pendo="messages-composer-input"] [contenteditable="true"]');
-  if (exactPendo && isElementVisible(exactPendo)) return exactPendo;
+  if (exactPendo && !isExcludedComposerEl(exactPendo) && isElementVisible(exactPendo)) return exactPendo;
 
-  const byQuill = document.querySelector('.respond-text-area.ql-container .ql-editor[contenteditable="true"], .composer-input .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"]');
-  if (byQuill && isElementVisible(byQuill)) return byQuill;
+  const byQuillCandidates = Array.from(document.querySelectorAll('.respond-text-area.ql-container .ql-editor[contenteditable="true"], .composer-input .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"]:not([data-placeholder*="@"])'));
+  for (const cand of byQuillCandidates) {
+    if (!isExcludedComposerEl(cand) && isElementVisible(cand)) return cand;
+  }
 
-  const byAttr = Array.from(document.querySelectorAll('[placeholder*="fragmentos"], [data-placeholder*="fragmentos"], [placeholder*="variables"], [data-placeholder*="variables"], [data-placeholder*="emoji"], [placeholder*="emoji"], [data-placeholder*="snippets"]'));
+  const byAttr = Array.from(document.querySelectorAll('[placeholder*="fragmentos"], [data-placeholder*="fragmentos"], [placeholder*="variables"], [data-placeholder*="variables"], [placeholder*="emoji"], [placeholder*="emoji"], [data-placeholder*="snippets"]'));
   for (const el of byAttr) {
-    if (el.closest('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud')) continue;
+    if (isExcludedComposerEl(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.top > 200 && r.left > 260) {
       return el;
@@ -630,13 +836,13 @@ function findChatComposer() {
     const parentContainer = t.closest('.composer-input, [class*="composer"], #mention, [contenteditable="true"]') || t.parentElement;
     if (parentContainer) {
       const ed = parentContainer.querySelector('[contenteditable="true"], textarea') || (parentContainer.isContentEditable ? parentContainer : null);
-      if (ed) return ed;
+      if (ed && !isExcludedComposerEl(ed)) return ed;
     }
   }
 
   const byClass = Array.from(document.querySelectorAll('.composer-input [contenteditable="true"], .ql-editor[contenteditable="true"], .ProseMirror[contenteditable="true"], .tiptap[contenteditable="true"], #mention [contenteditable="true"], [data-pw*="composer"] [contenteditable="true"], [class*="composer"] [contenteditable="true"]'));
   const validByClass = byClass.filter(el => {
-    if (el.closest('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud')) return false;
+    if (isExcludedComposerEl(el)) return false;
     const r = el.getBoundingClientRect();
     return r.top > 250 && r.left > 260 && r.height >= 18;
   });
@@ -645,13 +851,13 @@ function findChatComposer() {
   }
 
   const allEditables = Array.from(document.querySelectorAll('[contenteditable="true"], textarea, [role="textbox"]')).filter(el => {
-    if (el.closest('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud, #radar-sales-suggestion-box')) return false;
+    if (isExcludedComposerEl(el)) return false;
     const r = el.getBoundingClientRect();
     return r.top > 250 && r.left > 260 && r.width >= 120 && r.height >= 18;
   });
 
   if (allEditables.length > 0) {
-    allEditables.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+    allEditables.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
     return allEditables[0];
   }
 
@@ -665,19 +871,23 @@ function hasGreetingAlreadyBeenSent(greetingText) {
 
     // Contenedor principal de mensajes
     const chatPane = findChatScrollContainer() ||
-      document.querySelector('[data-pw="conversation-messages-list"], [class*="chat-history"], [class*="conversation-view"], [class*="chat-messages"]');
+      document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [class*="chat-history"], [class*="conversation-view"], [class*="chat-messages"]');
 
     if (!chatPane) return false;
 
-    // Buscar en todas las burbujas o filas de mensaje del chat
+    // Buscar en burbujas salientes del chat (EXCLUYENDO mensajes entrantes del lead o respuestas automáticas de historia)
     const bubbles = Array.from(chatPane.querySelectorAll(
+      '[data-pw="outgoing-message"], ' +
       '[class*="justify-end"], [class*="items-end"], [class*="flex-row-reverse"], ' +
       '[class*="message--sent"], [class*="status--sent"], [class*="status--delivered"], [class*="status--read"], ' +
-      '[class*="message-bubble"], [id^="message-item-"], [class*="message-item"], [data-pw*="message-item"]'
+      '[class*="message-bubble"]:not([data-pw="incoming-message"]), ' +
+      '[id^="message-item-"]:not([data-pw="incoming-message"])'
     ));
 
     for (const b of bubbles) {
       if (b.closest('.messenger-event-row, [is-event="true"], [data-pw*="event"]')) continue;
+      if (b.matches?.('[data-pw="incoming-message"]') || b.closest?.('[data-pw="incoming-message"]')) continue;
+      if (b.querySelector?.('[class*="justify-start"]') && !b.querySelector?.('[class*="justify-end"], [data-pw="outgoing-message"]')) continue;
       const text = (b.innerText || b.textContent || '').toLowerCase().trim();
       if (!text) continue;
 
@@ -705,64 +915,114 @@ function hasGreetingAlreadyBeenSent(greetingText) {
 async function writeTextIntoComposer(composer, text) {
   if (!composer) return false;
 
-  // 1. Dar foco al compositor
-  composer.focus();
-  await new Promise(r => setTimeout(r, 4));
+  let activeComp = composer;
+  const normComposerTxt = (val) => String(val || '').replace(/\u200B/g, '').replace(/\s+/g, ' ').trim();
+  const expectedNorm = normComposerTxt(text);
+  const expectedPrefix = expectedNorm.slice(0, Math.min(18, expectedNorm.length)).toLowerCase();
+  const hasInsertedText = () => {
+    const el = (activeComp && activeComp.isConnected !== false) ? activeComp : (findChatComposer() || activeComp);
+    if (!el) return false;
+    activeComp = el;
+    const cur = normComposerTxt(el.innerText || el.textContent || el.value || '').toLowerCase();
+    return expectedPrefix ? cur.includes(expectedPrefix) : cur.length > 0;
+  };
+
+  // 1. Cerrar menú Radix visible y liberar foco del dropdown de asignación antes de enfocar el editor
+  try {
+    const openListbox = Array.from(document.querySelectorAll('[role="listbox"]')).find(lb => isElementVisible(lb));
+    if (openListbox) {
+      openListbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: false, cancelable: true }));
+    }
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== activeComp && activeEl.closest('[data-pendo="messages-assignment"], [role="listbox"], [role="option"], [aria-haspopup="listbox"]')) {
+      if (typeof activeEl.blur === 'function') activeEl.blur();
+    }
+  } catch (e) {}
+
+  activeComp.focus();
+  await new Promise(r => setTimeout(r, 18));
+  if (activeComp.isConnected === false) {
+    activeComp = findChatComposer() || activeComp;
+  }
+  if (document.activeElement !== activeComp) {
+    try { activeComp.focus(); } catch (e) {}
+  }
+  try {
+    if (activeComp.dataset) activeComp.dataset.radarVueSync = '0';
+  } catch (e) {}
 
   // 2. Inyección directa en la instancia nativa de Quill en MAIN world (sin clic de envío)
   window.dispatchEvent(new CustomEvent('RADAR_PAGE_INSERT_TEXT', {
     detail: { text }
   }));
+  await new Promise(r => setTimeout(r, 20));
 
-  // 3. Inserción DOM en content script
-  let p = composer.querySelector('p');
-  if (!p) {
-    p = document.createElement('p');
-    p.style.margin = '0px';
-    composer.appendChild(p);
+  if (activeComp.isConnected === false) {
+    activeComp = findChatComposer() || activeComp;
+  }
+  const sendBtnBeforeFallback = findChatSendButton(activeComp);
+  const isSendDisabledBeforeFallback = Boolean(
+    sendBtnBeforeFallback &&
+    (
+      sendBtnBeforeFallback.disabled === true ||
+      sendBtnBeforeFallback.getAttribute('data-disabled') === 'true' ||
+      sendBtnBeforeFallback.hasAttribute('disabled')
+    )
+  );
+  const mainVueSynced = activeComp.dataset?.radarVueSync === '1';
+
+  // 3. Inserción nativa / fallback DOM si MAIN world no insertó o Vue aún mantiene el botón Send deshabilitado
+  if (!hasInsertedText() || (!mainVueSynced && isSendDisabledBeforeFallback)) {
+    activeComp.focus();
+    let p = activeComp.querySelector('p');
+    if (!p) {
+      p = document.createElement('p');
+      p.style.margin = '0px';
+      activeComp.appendChild(p);
+    }
+
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(p);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (e) { }
+
+    let execSuccess = false;
+    try {
+      execSuccess = document.execCommand('insertText', false, text);
+    } catch (e) { }
+
+    if (!execSuccess || !hasInsertedText()) {
+      p.textContent = text;
+      activeComp.classList?.remove?.('ql-blank');
+    }
+
+    // 4. Disparar eventos nativos de input para despertar los observadores reactivos de Vue
+    try {
+      activeComp.dispatchEvent(new InputEvent('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: 'insertText',
+        data: text
+      }));
+      activeComp.dispatchEvent(new InputEvent('input', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: 'insertText',
+        data: text
+      }));
+    } catch (e) { }
+
+    activeComp.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    activeComp.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   }
 
-  try {
-    const sel = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(p);
-    sel.removeAllRanges();
-    sel.addRange(range);
-  } catch (e) { }
-
-  let execSuccess = false;
-  try {
-    execSuccess = document.execCommand('insertText', false, text);
-  } catch (e) { }
-
-  if (!execSuccess || !(composer.innerText || composer.textContent || '').includes('Hola')) {
-    p.textContent = text;
-    composer.classList.remove('ql-blank');
-  }
-
-  // 4. Disparar eventos nativos de input para despertar los observadores reactivos de Vue
-  try {
-    composer.dispatchEvent(new InputEvent('beforeinput', {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      inputType: 'insertText',
-      data: text
-    }));
-    composer.dispatchEvent(new InputEvent('input', {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      inputType: 'insertText',
-      data: text
-    }));
-  } catch (e) { }
-
-  composer.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  composer.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-
-  // Habilitar inmediatamente el botón de envío
-  const sendBtn = findChatSendButton(composer);
+  // Habilitar el botón de envío tras confirmar que Vue/DOM recibió el texto
+  const sendBtn = findChatSendButton(activeComp);
   if (sendBtn) {
     try {
       sendBtn.removeAttribute('disabled');
@@ -772,10 +1032,9 @@ async function writeTextIntoComposer(composer, text) {
     } catch (e) { }
   }
 
-  await new Promise(r => setTimeout(r, 8));
+  await new Promise(r => setTimeout(r, 12));
 
-  const currentVal = (composer.innerText || composer.textContent || composer.value || '').trim();
-  return currentVal.length > 0;
+  return hasInsertedText();
 }
 
 // Inyectar texto fluidamente en el editor de mensajes (utilizado por el copiloto y sugerencias)
@@ -877,15 +1136,37 @@ function findChatSendButton(composer) {
 async function triggerMessageSend(composer) {
   if (!composer) return false;
 
-  const initialText = (composer.innerText || composer.textContent || composer.value || '').trim();
+  const getLiveComposer = () => (composer && composer.isConnected !== false) ? composer : (findChatComposer() || composer);
+  const readLiveText = () => {
+    const el = getLiveComposer();
+    return (el?.innerText || el?.textContent || el?.value || '').trim();
+  };
+
+  const initialText = readLiveText();
   if (!initialText || initialText.length === 0) {
     console.warn('⚠️ [FlashApartador] No se puede enviar porque el compositor está vacío antes de iniciar.');
     return false;
   }
 
-  // 1. Localizar el botón de envío
-  let sendBtn = findChatSendButton(composer);
+  // 1. Localizar el botón de envío y dar un respiro breve a Vue/Quill si acaba de insertarse el texto
+  let sendBtn = findChatSendButton(getLiveComposer());
   if (sendBtn) {
+    const isBtnDisabled = (b) => Boolean(
+      b && (b.disabled === true || b.hasAttribute?.('disabled') || b.getAttribute?.('data-disabled') === 'true')
+    );
+    if (isBtnDisabled(sendBtn)) {
+      for (let w = 0; w < 10; w++) {
+        await new Promise(r => setTimeout(r, 15));
+        const liveCompWait = getLiveComposer();
+        sendBtn = findChatSendButton(liveCompWait) || sendBtn;
+        if (!isBtnDisabled(sendBtn)) break;
+        if (w === 3 && liveCompWait) {
+          try {
+            liveCompWait.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          } catch (e) {}
+        }
+      }
+    }
     try {
       sendBtn.removeAttribute('disabled');
       sendBtn.setAttribute('data-disabled', 'false');
@@ -909,14 +1190,15 @@ async function triggerMessageSend(composer) {
   // Esperar 150ms a que Vue/Quill procese el despacho y limpie el compositor
   await new Promise(r => setTimeout(r, 150));
 
-  let remainingText = (composer.innerText || composer.textContent || composer.value || '').trim();
+  let remainingText = readLiveText();
   if (!remainingText || remainingText === '' || remainingText === '\n') {
     console.log('🚀 [FlashApartador] ¡Mensaje confirmado enviado con éxito (caja vacía tras clic)!');
     return true;
   }
 
-  // Si tras 150ms el texto sigue intacto, probar Enter simulado una sola vez
+  // Si tras 150ms el texto sigue intacto, probar Enter simulado en MAIN world y content script
   console.log('🔄 [FlashApartador] El texto aún sigue en la caja. Intentando envío con Enter...');
+  window.dispatchEvent(new CustomEvent('RADAR_PAGE_PRESS_ENTER'));
   const enterOpts = {
     key: 'Enter',
     code: 'Enter',
@@ -924,18 +1206,20 @@ async function triggerMessageSend(composer) {
     which: 13,
     bubbles: true,
     cancelable: true,
-    composed: true,
-    view: window
+    composed: true
   };
 
-  composer.focus();
-  composer.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
-  composer.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
+  const activeCompForEnter = getLiveComposer();
+  if (activeCompForEnter) {
+    activeCompForEnter.focus();
+    activeCompForEnter.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
+    activeCompForEnter.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
+  }
 
   // Esperar otros 180ms
   await new Promise(r => setTimeout(r, 180));
 
-  remainingText = (composer.innerText || composer.textContent || composer.value || '').trim();
+  remainingText = readLiveText();
   if (!remainingText || remainingText === '' || remainingText === '\n') {
     console.log('🚀 [FlashApartador] ¡Mensaje confirmado enviado con éxito (caja vacía tras Enter)!');
     return true;
@@ -946,30 +1230,60 @@ async function triggerMessageSend(composer) {
   window.dispatchEvent(new CustomEvent('RADAR_PAGE_CLICK_SEND'));
   await new Promise(r => setTimeout(r, 200));
 
-  remainingText = (composer.innerText || composer.textContent || composer.value || '').trim();
+  remainingText = readLiveText();
   if (!remainingText || remainingText === '' || remainingText === '\n') {
     console.log('🚀 [FlashApartador] ¡Mensaje confirmado enviado con éxito (caja vacía tras MAIN world)!');
     return true;
   }
 
-  // Si el texto ya no contiene "Hola" o se redujo drásticamente
-  if (!remainingText.toLowerCase().includes('hola')) {
+  // Si el texto original ya no está o cambió en la caja tras disparar envío
+  const initialPrefix = initialText.slice(0, Math.min(10, initialText.length)).toLowerCase();
+  if (initialPrefix && !remainingText.toLowerCase().includes(initialPrefix)) {
     return true;
   }
 
   return false;
 }
 
-// Localizar el botón de "Asumir" / "Takeover" si el Sales Agent está en control (frena al bot de inmediato)
+function isKnownAiAgentLabelOrAttr(text) {
+  if (!text) return false;
+  const s = String(text).toLowerCase().trim();
+  if (!s) return false;
+  if (
+    s.includes('sales agent') ||
+    s.includes('sales_agent') ||
+    s.includes('ai agent') ||
+    s.includes('ai_agent') ||
+    s.includes('agente ia') ||
+    s.includes('agente de ia') ||
+    s.includes('asistente ia') ||
+    s.includes('closer ia') ||
+    s.includes('🤑') ||
+    s.includes('😎') ||
+    s.includes('🤖')
+  ) {
+    return true;
+  }
+  return /\b(?:sales|agent|agente|bot|ia|ai)\b/i.test(s) && !/\b(?:diego|daniela|danny|dylan|aracely|meredith|claudia|sole|dorian|gabriela|juan|yuquita|yusabeth|nico)\b/i.test(s);
+}
+
+// Localizar el botón de "Asumir" / "Takeover" si el Sales Agent / IA está en control (frena al bot de inmediato)
 function findAsumirButton() {
-  // 1. FAST-PATH (0ms): Coincidencia directa por selectores específicos o texto en botones
+  const isIgnoredUi = (el) => Boolean(
+    !el ||
+    el.closest?.('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud, #radar-live-turn-pill, [data-pendo*="ai-assist"]')
+  );
+  const checkVis = (el) => typeof el?.getBoundingClientRect !== 'function' || isElementVisible(el);
+
+  // 1. FAST-PATH: Coincidencia directa por selectores específicos o texto en botones visibles
   const directCandidates = Array.from(document.querySelectorAll(
     'button, [role="button"], a.v-btn, a[class*="btn"], [data-pw*="takeover"], [data-pw*="asumir"], [data-testid*="takeover"], [data-pendo*="takeover"], [class*="takeover"]'
   ));
 
   for (const b of directCandidates) {
-    if (b.closest('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud')) continue;
+    if (isIgnoredUi(b) || !checkVis(b)) continue;
     const txt = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim().toLowerCase();
+    if (txt === 'asistente ia' || txt === 'ai assist' || txt.includes('asistente de escritura')) continue;
     if (
       txt === 'takeover' ||
       txt === 'asumir' ||
@@ -980,29 +1294,37 @@ function findAsumirButton() {
       txt === 'take over' ||
       txt === 'take-over' ||
       txt.includes('tomar control') ||
+      txt.includes('tomar el control') ||
+      txt.includes('hacerse cargo') ||
+      txt.includes('intervenir') ||
       txt.includes('stop workflow') ||
       txt.includes('detener flujo') ||
       txt.includes('stop bot') ||
       txt.includes('pause bot') ||
       txt.includes('detener bot') ||
-      txt.includes('desactivar')
+      txt.includes('pausar bot') ||
+      txt.includes('detener ia') ||
+      txt.includes('pausar ia') ||
+      txt.includes('detener agente') ||
+      txt.includes('pausar agente') ||
+      txt.includes('responder manualmente')
     ) {
       return b;
     }
     const aria = (b.getAttribute('aria-label') || '').toLowerCase();
     const dataPw = (b.getAttribute('data-pw') || '').toLowerCase();
     const dataTest = (b.getAttribute('data-testid') || '').toLowerCase();
-    if (aria.includes('asumir') || dataPw.includes('asumir') || aria.includes('takeover') || dataPw.includes('takeover') || dataTest.includes('takeover')) {
+    if (aria.includes('asumir') || dataPw.includes('asumir') || aria.includes('takeover') || dataPw.includes('takeover') || dataTest.includes('takeover') || aria.includes('tomar el control')) {
       return b;
     }
   }
 
-  // 2. Coincidencia en Banners, Alertas o Notificaciones de Sales Agent o Workflows
+  // 2. Coincidencia en Banners, Alertas o Notificaciones de Sales Agent, Agente IA o Workflows
   const bannerContainers = Array.from(document.querySelectorAll(
     '[class*="banner"], [class*="alert"], [class*="callout"], [role="alert"], [class*="notice"], [class*="notification"], [class*="handling"], [data-pw*="alert"]'
   ));
   for (const el of bannerContainers) {
-    if (el.closest('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud')) continue;
+    if (isIgnoredUi(el) || !checkVis(el)) continue;
     const t = (el.innerText || el.textContent || '').toLowerCase();
     if (
       t.includes('sales agent') ||
@@ -1010,23 +1332,43 @@ function findAsumirButton() {
       t.includes('sales está escribiendo') ||
       t.includes('handling') ||
       t.includes('gestionando') ||
+      t.includes('atendiendo') ||
       t.includes('workflow') ||
       t.includes('flujo de trabajo') ||
       t.includes('ai agent') ||
+      t.includes('agente ia') ||
+      t.includes('agente de ia') ||
+      t.includes('toma el control') ||
+      t.includes('dejar de responder') ||
       t.includes('stop responding')
     ) {
-      // Buscar botón específico de acción dentro de este banner
-      const btnInBanner = el.querySelector('button, [role="button"], a');
+      const bannerBtns = Array.from(el.querySelectorAll('button, [role="button"], a'));
+      const btnInBanner = bannerBtns.find(ab => {
+        if (isIgnoredUi(ab) || !checkVis(ab)) return false;
+        const abt = (ab.innerText || ab.textContent || ab.getAttribute('aria-label') || '').toLowerCase();
+        if (!abt || abt.includes('desactivar')) return false;
+        return (
+          abt.includes('asumir') ||
+          abt.includes('take') ||
+          abt.includes('control') ||
+          abt.includes('cargo') ||
+          abt.includes('intervenir') ||
+          abt.includes('stop') ||
+          abt.includes('detener') ||
+          abt.includes('pausar') ||
+          abt.includes('responder')
+        );
+      });
       if (btnInBanner) return btnInBanner;
     }
   }
 
   // 3. Búsqueda profunda en elementos individuales (hojas del DOM)
   const allLeafs = Array.from(document.querySelectorAll('span, div, a')).filter(el => {
-    if (el.closest('#respond-radar-widget, #radar-dom-scan-modal, #radar-flash-hud')) return false;
+    if (isIgnoredUi(el) || !checkVis(el)) return false;
     if (el.children.length > 0) return false;
     const s = (el.innerText || el.textContent || '').trim().toLowerCase();
-    return s === 'takeover' || s === 'asumir' || s === 'take over' || s === 'take-over';
+    return s === 'takeover' || s === 'asumir' || s === 'take over' || s === 'take-over' || s === 'tomar el control' || s === 'hacerse cargo';
   });
   if (allLeafs.length > 0) {
     return allLeafs[0].closest('button, [role="button"], a') || allLeafs[0];
@@ -1452,32 +1794,36 @@ async function openAssigneeMenu() {
     document.activeElement.blur();
   }
 
-  // 1. Selector directo Respond.io (100% verificado en respond_dump.html):
+  // 1. Selector directo Respond.io (esperar hasta ~110ms a que Radix monte el listbox antes de re-clickear)
   const primaryTrigger = document.querySelector('[data-pendo="messages-assignment"] button[role="combobox"], [data-pendo="messages-assignment"] button, button[data-pendo="messages-assignment"]');
   if (primaryTrigger) {
     clickElementByCoordinates(primaryTrigger);
     triggerRadixClick(primaryTrigger);
     if (typeof primaryTrigger.click === 'function') primaryTrigger.click();
-    await new Promise(r => setTimeout(r, 6));
-    if (findAsignarAMiMenuItem()) return true;
+    for (let t = 0; t < 6; t++) {
+      await new Promise(r => setTimeout(r, 18));
+      if (findAsignarAMiMenuItem()) return true;
+    }
   }
 
   // 2. Elementos detectados en findHeaderAssigneeElements (que NUNCA tocan colaboradores)
   const candidates = findHeaderAssigneeElements();
 
   for (const el of candidates) {
+    if (el === primaryTrigger) continue;
     clickElementByCoordinates(el);
     triggerRadixClick(el);
     const clickable = el.closest('button, [role="button"], [data-state], div') || el;
     clickElementByCoordinates(clickable);
     triggerRadixClick(clickable);
 
-    await new Promise(r => setTimeout(r, 6));
+    await new Promise(r => setTimeout(r, 24));
     if (findAsignarAMiMenuItem()) return true;
   }
 
   // 3. Fallback: buscar botones combobox en la cabecera (EXCLUYENDO ESTRICTAMENTE BOTONES DE COLABORADORES)
   const dropdownTriggers = Array.from(document.querySelectorAll('button[role="combobox"], [data-pendo*="assignment"] button')).filter(b => {
+    if (b === primaryTrigger) return false;
     if (b.closest('[data-pw="btn-collaborators"], [data-pendo*="collaborat"], [aria-label*="colabora"]')) return false;
     if (b.querySelector('.icon-people, .icon-user-add')) return false;
     const r = b.getBoundingClientRect();
@@ -1487,21 +1833,28 @@ async function openAssigneeMenu() {
   for (const trigger of dropdownTriggers) {
     clickElementByCoordinates(trigger);
     triggerRadixClick(trigger);
-    await new Promise(r => setTimeout(r, 6));
+    await new Promise(r => setTimeout(r, 24));
     if (findAsignarAMiMenuItem()) return true;
   }
 
   triggerCtrlMShortcut();
-  await new Promise(r => setTimeout(r, 8));
+  await new Promise(r => setTimeout(r, 28));
   if (findAsignarAMiMenuItem()) return true;
 
   return false;
 }
 
 function findAsignarAMiMenuItem() {
+  const selfIdentity = resolveDomSelfIdentity();
+  const domIsCustomSeat = selfIdentity.isCustomRespondSeat;
+
   // 1. Selector exacto directo basado en el DOM de Radix Vue de Respond.io (verificado en respond_dump.html y logs)
-  const direct = document.querySelector('[role="option"][label="Asignar a mí"], [role="option"][label*="Asignar a m" i], [role="option"][label*="Assign to me" i], [role="option"][label*="Daniela Tacuri" i], [data-radix-vue-collection-item][label="Asignar a mí"]');
-  if (direct && isElementVisible(direct)) return direct;
+  const directSelf = document.querySelector('[role="option"][label="Asignar a mí"], [role="option"][label*="Asignar a m" i], [role="option"][label*="Assign to me" i], [data-radix-vue-collection-item][label="Asignar a mí"]');
+  if (directSelf && isElementVisible(directSelf)) return directSelf;
+  if (!domIsCustomSeat) {
+    const directDaniela = document.querySelector('[role="option"][label*="Daniela Tacuri" i]');
+    if (directDaniela && isElementVisible(directDaniela)) return directDaniela;
+  }
 
   // 2. Buscar opciones dentro del menú desplegable de Radix / Reka (EXCLUYENDO MENÚS AJENOS)
   const options = Array.from(document.querySelectorAll('[role="option"], [data-radix-vue-collection-item], [role="listbox"] div'));
@@ -1510,6 +1863,9 @@ function findAsignarAMiMenuItem() {
     if (!isElementVisible(opt)) continue;
     const lbl = (opt.getAttribute('label') || '').toLowerCase().trim();
     const txt = (opt.innerText || opt.textContent || '').toLowerCase().trim();
+    const matchesDomSelf = selfIdentity.allSelfNames.some(c =>
+      doesDomSelfCandidateMatch(lbl, c) || doesDomSelfCandidateMatch(txt, c)
+    );
 
     if (
       lbl === 'asignar a mí' ||
@@ -1518,16 +1874,21 @@ function findAsignarAMiMenuItem() {
       lbl.startsWith('asignar a mi') ||
       lbl === 'assign to me' ||
       lbl.startsWith('assign to me') ||
-      lbl.includes('daniela tacuri') ||
-      (lbl.includes('daniela') && !lbl.includes('moya')) ||
+      matchesDomSelf ||
+      (!domIsCustomSeat && (
+        lbl.includes('daniela tacuri') ||
+        (lbl.includes('daniela') && !lbl.includes('moya'))
+      )) ||
       txt === 'asignar a mí' ||
       txt === 'asignar a mi' ||
       txt.startsWith('asignar a mí') ||
       txt.startsWith('asignar a mi') ||
       txt === 'assign to me' ||
       txt.startsWith('assign to me') ||
-      txt.includes('daniela tacuri') ||
-      (txt.includes('daniela') && !txt.includes('moya'))
+      (!domIsCustomSeat && (
+        txt.includes('daniela tacuri') ||
+        (txt.includes('daniela') && !txt.includes('moya'))
+      ))
     ) {
       return opt.closest('[role="option"], [data-radix-vue-collection-item]') || opt;
     }
@@ -1559,12 +1920,19 @@ async function assignConversationToMe() {
       if (typeof item.click === 'function') item.click();
       return true;
     }
-    // Reintentar abrir en intento 6 si aún no apareció
-    if (attempt === 6) {
+    if (attempt === 12 && !document.querySelector('[role="listbox"]')) {
       await openAssigneeMenu();
     }
-    await new Promise(r => setTimeout(r, 12));
+    await new Promise(r => setTimeout(r, 15));
   }
+
+  // Si quedó el menú Radix abierto y no hubo coincidencia, cerrarlo directo sobre el listbox sin propagar Escape global a window
+  try {
+    const openListbox = Array.from(document.querySelectorAll('[role="listbox"]')).find(lb => isElementVisible(lb));
+    if (openListbox) {
+      openListbox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: false, cancelable: true }));
+    }
+  } catch (e) { }
 
   return false;
 }
@@ -1583,11 +1951,13 @@ function getOpenChatAssigneeStatus() {
   const fullAssigneeText = `${label} ${truncText} ${rawAssignText}`.toLowerCase();
 
   // Selector específico del encabezado de la conversación activa (NUNCA main header para evitar leer las pestañas del navegador)
-  const chatHeader = document.querySelector('[data-pw="conversation-header"], [class*="conversation-view"] header, [class*="chat-header"], [class*="conversation-header"]');
+  const chatHeader = document.querySelector('[data-pw="conversation-header"], [class*="conversation-view"] header, [class*="chat-header"], [class*="conversation-header"]') ||
+    document.querySelector('#messenger [data-pw="lbl-contact-name"]')?.closest?.('[class*="border-b"]') ||
+    null;
   const chatHeaderText = (chatHeader?.innerText || '').toLowerCase();
 
-  // Vista de chat central para detectar eventos de asignación a compañeros ("Assigned to Meredith", etc.)
-  const fullConversationView = document.querySelector('[data-pw="conversation-view"], [class*="conversation-view"], main');
+  // Vista de chat central EXCLUSIVA del hilo activo (NUNCA <main>, que incluye la lista lateral de todos los chats)
+  const fullConversationView = document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [data-pw="conversation-view"], [class*="conversation-view"]');
   const chatPaneText = (fullConversationView?.innerText || '').toLowerCase();
 
   // -------------------------------------------------------------------------
@@ -1638,12 +2008,71 @@ function getOpenChatAssigneeStatus() {
     return { isAllowed: false, isMine: false, isOtherHuman: true, isSalesAgent: false, isUnassigned: false, name: 'Diego Tacuri' };
   }
 
-  // B. Daniela Tacuri (Ya nos pertenece en esta cuenta)
-  if (
+  // B. Operador activo / sesión Respond.io / Daniela Tacuri / último evento "Asignado a ti" (Ya nos pertenece en esta cuenta)
+  const selfIdentity = resolveDomSelfIdentity();
+  const isLoggedSelfAssignee = selfIdentity.allSelfNames.some(c => doesDomSelfCandidateMatch(fullAssigneeText, c));
+  const matchesLegacyDaniela = !selfIdentity.isCustomRespondSeat && (
     fullAssigneeText.includes('daniela tacuri') ||
     (fullAssigneeText.includes('daniela') && !fullAssigneeText.includes('moya'))
-  ) {
-    return { isAllowed: false, isMine: true, isOtherHuman: false, isSalesAgent: false, isUnassigned: false, name: 'Daniela Tacuri' };
+  );
+  const latestThreadAssignTarget = (() => {
+    if (!chatPaneText) return '';
+    const evRe = /(?:asignado\s+a|assigned(?:\s+this\s+(?:person|contact|conversation))?\s+to|asign[oó](?:\s+a\s+esta\s+persona|\s+este\s+contacto)?\s+a)\s+([^\n.,;]+)/gi;
+    let lastTarget = '';
+    let m;
+    while ((m = evRe.exec(chatPaneText)) !== null) {
+      lastTarget = String(m[1] || '').trim().toLowerCase();
+    }
+    return lastTarget;
+  })();
+  const isLatestThreadAssignToSalesAgent = Boolean(
+    latestThreadAssignTarget &&
+    (
+      latestThreadAssignTarget.startsWith('sales agent') ||
+      latestThreadAssignTarget.startsWith('sales_agent') ||
+      latestThreadAssignTarget.startsWith('ai agent') ||
+      latestThreadAssignTarget.startsWith('agente ia') ||
+      latestThreadAssignTarget.startsWith('agente de ia')
+    )
+  );
+  const isLatestThreadAssignToMe = (() => {
+    if (!/^(?:ti|you)\b/.test(latestThreadAssignTarget)) return false;
+    const hdrLow = fullAssigneeText.trim();
+    if (
+      !hdrLow ||
+      hdrLow === 'asignar' ||
+      hdrLow === 'assign' ||
+      hdrLow.includes('sin asignar') ||
+      hdrLow.includes('unassigned') ||
+      isKnownAiAgentLabelOrAttr(hdrLow)
+    ) {
+      return false;
+    }
+    const isStaticTm = typeof isStaticProtectedTeammateLabel === 'function'
+      ? isStaticProtectedTeammateLabel(hdrLow)
+      : (typeof TEAMMATE_NAMES !== 'undefined' && TEAMMATE_NAMES.some(n => hdrLow.includes(n))) ||
+        (typeof TEAMMATE_SHORT_REGEX !== 'undefined' && TEAMMATE_SHORT_REGEX.some(re => re.test(hdrLow)));
+    return !isStaticTm;
+  })();
+  if (isLoggedSelfAssignee || matchesLegacyDaniela || isLatestThreadAssignToMe) {
+    if (isLatestThreadAssignToMe) {
+      const cleanHdr = (label || truncText || '').trim();
+      if (cleanHdr && cleanHdr.length >= 3 && !cleanHdr.toLowerCase().includes('diego')) {
+        try {
+          if (typeof window !== 'undefined') {
+            window.__radarLastSelfAssignedLabel = cleanHdr;
+            if (!cleanHdr.includes('...')) window.__radarSessionUserName = cleanHdr;
+          }
+        } catch (e) {}
+      }
+    }
+    return { isAllowed: false, isMine: true, isOtherHuman: false, isSalesAgent: false, isUnassigned: false, name: label || selfIdentity.primaryName || 'Daniela Tacuri' };
+  }
+
+  // B2. Si el evento MÁS RECIENTE del hilo es literalmente "Asignado a Sales agent" (ej. el workflow reasignó a la IA
+  // justo después de "Asignado a ti" mientras la cabecera aún tarda ~150ms en cambiar de nombre a Sales agent):
+  if (isLatestThreadAssignToSalesAgent) {
+    return { isAllowed: true, isSalesAgent: true, isUnassigned: false, isOtherHuman: false, name: 'Sales agent' };
   }
 
   // C. Compañeros del equipo humano (Meredith, Claudia, Sole, Dorian, etc.)
@@ -1660,6 +2089,7 @@ function getOpenChatAssigneeStatus() {
   // D. Detección en eventos del chat de asignación a compañero ("Assigned to Meredith", etc.)
   if (typeof TEAMMATE_NAMES !== 'undefined') {
     for (const tm of TEAMMATE_NAMES) {
+      if (selfIdentity.allSelfNames.some(c => doesDomSelfCandidateMatch(tm, c) || doesDomSelfCandidateMatch(c, tm))) continue;
       if (tm.length >= 3) {
         if (
           chatPaneText.includes(`assigned to ${tm}`) ||
@@ -1676,46 +2106,83 @@ function getOpenChatAssigneeStatus() {
     }
   }
 
-  // E. Asesor humano con nombre en el label (que no sea unassigned ni bot)
-  if (label.length >= 2 && !label.toLowerCase().includes('agent') && !label.toLowerCase().includes('asignar') && !label.toLowerCase().includes('sales') && !label.toLowerCase().includes('unassigned') && !label.toLowerCase().includes('bot')) {
-    console.log(`🛡️ [FlashApartador] Chat asignado a asesor humano "${label}". RECHAZADO.`);
-    return { isAllowed: false, isOtherHuman: true, isUnassigned: false, isSalesAgent: false, name: label };
-  }
-
-  // F. Avatar humano en el contenedor de asignación (sin iconos de bot)
+  // E / PASO 1: Distinguir Agente IA / Sales Agent / Sin asignar vs Asesor Humano
+  const lowerLbl = label.toLowerCase();
+  const truncLower = truncText.toLowerCase();
+  const rawLower = rawAssignText.toLowerCase();
+  const hasBotIcon = !!assignmentContainer?.querySelector(
+    '.icon-custom-user-square-bold, [class*="custom-user"], [class*="robot"], [class*="ai-agent"], [data-id*="ai-agent"]'
+  );
   const hasHumanAvatarImg = !!assignmentContainer?.querySelector('img[src*="avatar"], img[src*="googleusercontent"]');
-  const hasBotIcon = !!assignmentContainer?.querySelector('.icon-custom-user-square-bold, [class*="custom-user"]');
-  if (hasHumanAvatarImg && !hasBotIcon && !fullAssigneeText.includes('sales') && !fullAssigneeText.includes('agent') && !fullAssigneeText.includes('bot')) {
-    console.log('🛡️ [FlashApartador] Avatar humano de compañero detectado en asignación. RECHAZADO.');
-    return { isAllowed: false, isOtherHuman: true, isUnassigned: false, isSalesAgent: false, name: 'Asesor Humano' };
+  const earlyTakeover = findAsumirButton();
+  const isLabelBotEmoji = /^[\p{Extended_Pictographic}\s]+$/u.test(label) || lowerLbl.includes('🤑') || lowerLbl.includes('😎') || lowerLbl.includes('🤖');
+  const isAiOrBotLabel = (
+    isLabelBotEmoji ||
+    isKnownAiAgentLabelOrAttr(label) ||
+    isKnownAiAgentLabelOrAttr(truncLower) ||
+    !!assignmentContainer?.querySelector('[data-id*="ai-agent"]') ||
+    (hasBotIcon && (!label || isKnownAiAgentLabelOrAttr(label)))
+  );
+
+  // B-pre. Si hay botón "Asumir", evento más reciente "Asignado a Sales agent" o Agente IA / Sales Agent activo (SOLO IA)
+  if (
+    earlyTakeover ||
+    isLatestThreadAssignToSalesAgent ||
+    (
+      !hasHumanAvatarImg &&
+      (
+        isAiOrBotLabel ||
+        fullAssigneeText.includes('sales agent') ||
+        fullAssigneeText.includes('sales_agent') ||
+        fullAssigneeText.includes('ai agent') ||
+        fullAssigneeText.includes('agente ia') ||
+        fullAssigneeText.includes('agente de ia') ||
+        (hasBotIcon && fullAssigneeText.includes('agent')) ||
+        fullAssigneeText.includes('🤑') ||
+        fullAssigneeText.includes('😎') ||
+        fullAssigneeText.includes('🤖')
+      )
+    )
+  ) {
+    return { isAllowed: true, isSalesAgent: true, isUnassigned: false, isOtherHuman: false, name: label || truncText || 'Sales agent' };
   }
 
-  // -------------------------------------------------------------------------
-  // PASO 1: COMPROBACIÓN DE "SIN ASIGNAR" Y "SALES AGENT"
-  // Solo se evalúa si NO pertenece a Diego ni a ningún compañero humano.
-  // -------------------------------------------------------------------------
-  const earlyTakeover = findAsumirButton();
-
-  // A. Sin Asignar explícito (en inglés o español)
+  // A. Sin Asignar explícito (en inglés o español, incluido botón "Asignar" vacío)
+  const isPlaceholderAssign = (lowerLbl === 'asignar' || lowerLbl === 'assign' || truncLower === 'asignar' || truncLower === 'assign' || (!label && rawLower === 'asignar'));
+  const isEmptyAssignTriggerWithIcon = Boolean(
+    assignmentContainer &&
+    !hasHumanAvatarImg &&
+    !label &&
+    !truncLower &&
+    !rawLower &&
+    assignmentContainer.querySelector('i, svg')
+  );
   if (
     fullAssigneeText.includes('sin asignar') ||
     fullAssigneeText.includes('unassigned') ||
     fullAssigneeText.includes('desasignar') ||
+    isPlaceholderAssign ||
+    isEmptyAssignTriggerWithIcon ||
     (chatHeaderText.includes('unassigned') && !chatHeaderText.includes('assigned to')) ||
     (hasBotIcon && !label)
   ) {
     return { isAllowed: true, isUnassigned: true, isSalesAgent: false, isOtherHuman: false, name: 'Sin asignar' };
   }
 
-  // B. Sales Agent o Bot activo (con botón Asumir / Takeover disponible)
+  // E. Asesor humano con nombre en el label (después de descartar IA / Sin asignar)
   if (
-    fullAssigneeText.includes('sales agent') ||
-    fullAssigneeText.includes('sales_agent') ||
-    (hasBotIcon && fullAssigneeText.includes('agent')) ||
-    fullAssigneeText.includes('🤑') ||
-    (earlyTakeover && !fullAssigneeText && !label)
+    label.length >= 2 &&
+    !lowerLbl.includes('asignar') &&
+    !lowerLbl.includes('unassigned')
   ) {
-    return { isAllowed: true, isSalesAgent: true, isUnassigned: false, isOtherHuman: false, name: 'Sales agent' };
+    console.log(`🛡️ [FlashApartador] Chat asignado a asesor humano "${label}". RECHAZADO.`);
+    return { isAllowed: false, isOtherHuman: true, isUnassigned: false, isSalesAgent: false, name: label };
+  }
+
+  // F. Avatar humano en el contenedor de asignación
+  if (hasHumanAvatarImg) {
+    console.log('🛡️ [FlashApartador] Avatar humano de compañero detectado en asignación. RECHAZADO.');
+    return { isAllowed: false, isOtherHuman: true, isUnassigned: false, isSalesAgent: false, name: 'Asesor Humano' };
   }
 
   // Menú desplegable abierto con selección de compañero

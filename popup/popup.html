@@ -97,7 +97,7 @@
       <div class="filter-tabs-bar">
         <button type="button" class="tab-btn active" data-filter="mine" id="tab-mine">
           <svg class="radar-svg-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-          <span>Mis Leads (<span id="tab-count-mine">0</span>)</span>
+          <span><span id="tab-mine-label">Mis Leads</span> (<span id="tab-count-mine">0</span>)</span>
         </button>
         <button type="button" class="tab-btn" data-filter="sold" id="tab-sold">
           <svg class="radar-svg-icon text-emerald" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
@@ -280,6 +280,63 @@
     <!-- ===================================================================== -->
     <div class="view-panel" id="view-settings">
       <div class="settings-scroll">
+        <!-- Tarjeta: Perfil del Operador & Permisos del Navegador -->
+        <div class="settings-card" id="settings-operator-permissions-card">
+          <div class="card-header">
+            <span class="card-icon">
+              <svg class="radar-svg-icon text-cyan" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </span>
+            <div class="card-title-group">
+              <span class="card-title">Operador & Permisos del Navegador</span>
+              <span class="card-desc">Nombre visible en etiquetas y diagnóstico para solicitudes de toma</span>
+            </div>
+            <span class="status-pill-tag" id="operator-name-badge-status">Pendiente</span>
+          </div>
+          <div class="card-body">
+            <div class="operator-name-row">
+              <input type="text" id="operator-name-input" class="form-input" maxlength="32" placeholder="Ej: Aracely, Dylan, Juan, Carlos...">
+              <button type="button" class="btn-subaction btn-primary-soft" id="btn-save-operator-name" style="white-space: nowrap; padding: 6px 12px; font-weight: 700;">
+                <span>Guardar</span>
+              </button>
+            </div>
+            <div class="setting-item-row" style="margin: 8px 0 6px; flex-wrap: wrap; gap: 6px;">
+              <span class="setting-item-lbl">Modo Auto-Apartador:</span>
+              <div class="choice-group" id="popup-apartador-mode-group">
+                <button type="button" class="choice-btn active" data-mode="flash" id="popup-mode-flash">⚡ Flash</button>
+                <button type="button" class="choice-btn" data-mode="human_agile" id="popup-mode-human_agile">🧑 Ágil 3.0s</button>
+              </div>
+              <div class="popup-agile-time-wrap" title="Segundos objetivo en Modo Ágil (ej: 2.6, 3, 3.5)">
+                <span class="popup-agile-time-lbl">⏱️ Ágil:</span>
+                <input type="text" inputmode="decimal" maxlength="5" id="popup-agile-seconds-input" class="popup-agile-sec-input" value="3.0">
+                <span class="popup-agile-time-unit">s</span>
+              </div>
+            </div>
+            <div class="perm-check-list">
+              <div class="perm-check-item">
+                <span>Servidor de Turnos (Firebase)</span>
+                <span class="status-pill-tag" id="perm-status-firebase">Sin comprobar</span>
+              </div>
+              <div class="perm-check-item">
+                <span>Notificaciones de Toma (Navegador)</span>
+                <span class="status-pill-tag" id="perm-status-notifications">Sin comprobar</span>
+              </div>
+              <div class="perm-check-item">
+                <span>Permisos de Sitio (Respond.io)</span>
+                <span class="status-pill-tag" id="perm-status-hosts">Sin comprobar</span>
+              </div>
+            </div>
+            <div class="perm-diagnostic-hint hidden" id="perm-diagnostic-hint"></div>
+            <div class="card-btn-row" style="margin-top: 8px;">
+              <button type="button" class="btn-subaction" id="btn-check-browser-permissions">
+                <span>Verificar Permisos</span>
+              </button>
+              <button type="button" class="btn-subaction btn-primary-soft" id="btn-grant-browser-permissions">
+                <span>Activar Permisos y Alertas</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <!-- Tarjeta: Configuración de Comisiones (Ganancia Personal) -->
         <div class="settings-card" id="settings-commissions-card">
           <div class="card-header">

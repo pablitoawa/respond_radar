@@ -142,12 +142,33 @@ function analyzeInboxCard(card) {
   ].join(' ').toLowerCase() : '';
 
   const teammatesList = typeof TEAMMATE_NAMES !== 'undefined' ? TEAMMATE_NAMES : [];
+  const crawlerSessionSeat = (typeof window !== 'undefined' && window.__radarSessionUserName ? window.__radarSessionUserName : '').trim().toLowerCase();
+  const crawlerSelfRaw = (crawlerSessionSeat || (typeof radarOperatorName === 'string' ? radarOperatorName : '')).trim().toLowerCase();
+  const crawlerSelfFirst = crawlerSelfRaw.split(/\s+/)[0] || '';
+  const isCrawlerSelf = (s) => {
+    if (!s || !crawlerSelfRaw || crawlerSelfRaw.length < 3 || crawlerSelfRaw.includes('diego')) return false;
+    return s.includes(crawlerSelfRaw) || (
+      crawlerSelfFirst.length >= 4 &&
+      !crawlerSelfFirst.startsWith('diego') &&
+      !crawlerSelfFirst.startsWith('admin') &&
+      s.includes(crawlerSelfFirst) &&
+      !(crawlerSelfFirst === 'daniela' && s.includes('moya'))
+    );
+  };
 
   if (assigneeEl) {
-    if (assigneeEl.querySelector('.icon-custom-user-square-bold, [class*="custom-user"]')) {
-      owner = 'Sales Agent'; // Icono cuadrado estándar para bot Sales Agent / Sin asignar
-    } else {
+    const hasCardHumanImg = !!assigneeEl.querySelector('img[src*="googleusercontent"], img[src*="profile_avatar"], img[src*="avatar"]') &&
+      !assigneeAttrs.includes('sales agent') && !assigneeAttrs.includes('ai agent') && !assigneeAttrs.includes('bot');
+    const rawAssInner = (assigneeEl.innerText || '').trim();
+    const hasCardInitials = !assigneeEl.querySelector('i, svg, img') && /^[a-zA-ZáéíóúÁÉÍÓÚñÑ]{1,3}$/.test(rawAssInner);
+    if (
+      assigneeEl.querySelector('.icon-custom-user-square-bold, [class*="custom-user"], [class*="robot"], [class*="ai-agent"], [data-id*="ai-agent"]') ||
+      (!hasCardHumanImg && !hasCardInitials && !isCrawlerSelf(assigneeAttrs) && !assigneeAttrs.includes('diego') && !assigneeAttrs.includes('daniela') && !(assigneeAttrs && typeof isTeammateName === 'function' && isTeammateName(assigneeAttrs)) && !!assigneeEl.querySelector('i, svg'))
+    ) {
+      owner = 'Sales Agent'; // Icono de bot / IA / sin foto (se confirmará nombre real al abrir)
+    } else if (!hasCardHumanImg || assigneeAttrs.includes('sales') || assigneeAttrs.includes('agent') || assigneeAttrs.includes('bot')) {
       if (
+        isCrawlerSelf(assigneeAttrs) ||
         assigneeAttrs.includes('daniela tacuri') ||
         (assigneeAttrs.includes('daniela') && !assigneeAttrs.includes('moya'))
       ) {
@@ -160,17 +181,40 @@ function analyzeInboxCard(card) {
       } else if (
         assigneeAttrs.includes('sales agent') ||
         assigneeAttrs.includes('sales_agent') ||
+        assigneeAttrs.includes('ai agent') ||
+        assigneeAttrs.includes('agente ia') ||
+        assigneeAttrs.includes('agente de ia') ||
+        assigneeAttrs.includes('asistente ia') ||
         assigneeAttrs.includes('sales') ||
         assigneeAttrs.includes('agent') ||
         assigneeAttrs.includes('bot') ||
         /\p{Extended_Pictographic}/u.test(assigneeAttrs) ||
-        /\p{Extended_Pictographic}/u.test(assigneeEl?.innerText || '')
+        /\p{Extended_Pictographic}/u.test(rawAssInner)
       ) {
         owner = 'Sales Agent';
       } else if (assigneeAttrs.includes('sin asignar') || assigneeAttrs.includes('unassigned')) {
         owner = 'Sin asignar';
       } else {
         for (const tm of teammatesList) {
+          if (crawlerSelfRaw && (crawlerSelfRaw.includes(tm) || (tm.length >= 4 && tm === crawlerSelfFirst))) continue;
+          if (assigneeAttrs.includes(tm)) {
+            owner = tm;
+            break;
+          }
+        }
+      }
+    } else {
+      if (
+        isCrawlerSelf(assigneeAttrs) ||
+        assigneeAttrs.includes('daniela tacuri') ||
+        (assigneeAttrs.includes('daniela') && !assigneeAttrs.includes('moya'))
+      ) {
+        owner = 'Daniela (Mía)';
+      } else if (assigneeAttrs.includes('diego tacuri') || assigneeAttrs.includes('diego')) {
+        owner = 'Diego';
+      } else {
+        for (const tm of teammatesList) {
+          if (crawlerSelfRaw && (crawlerSelfRaw.includes(tm) || (tm.length >= 4 && tm === crawlerSelfFirst))) continue;
           if (assigneeAttrs.includes(tm)) {
             owner = tm;
             break;
@@ -193,6 +237,7 @@ function analyzeInboxCard(card) {
     } else if (textWithoutName.includes('sin asignar') || textWithoutName.includes('unassigned')) {
       owner = 'Sin asignar';
     } else if (
+      isCrawlerSelf(textWithoutName) ||
       textWithoutName.includes('daniela tacuri') ||
       (textWithoutName.includes('daniela') && !textWithoutName.includes('moya')) ||
       textWithoutName.includes('mía')
@@ -357,6 +402,7 @@ function updateChatListBadges() {
         } else {
           const followUp = typeof getFollowUpStatus === 'function' ? getFollowUpStatus(lead.followUpDate) : null;
           const followUpSuffix = followUp ? ` · ${followUp.badge}` : '';
+          const advisorLabel = typeof getRadarDisplayAdvisorName === 'function' ? getRadarDisplayAdvisorName() : 'Dey';
 
           if (lead.processStage) {
             const stageSlug = typeof getStageSlug === 'function' ? getStageSlug(lead.processStage) : '';
@@ -364,14 +410,14 @@ function updateChatListBadges() {
             if (followUp && (followUp.status === 'today' || followUp.status === 'overdue')) {
               badgeClass += ' has-urgent-followup';
             }
-            badgeText = `⭐ Dey · ${lead.processStage}${followUpSuffix}`;
+            badgeText = `⭐ ${advisorLabel} · ${lead.processStage}${followUpSuffix}`;
           } else {
             badgeClass += ' team-mine';
             if (followUp && (followUp.status === 'today' || followUp.status === 'overdue')) {
               badgeClass += ' has-urgent-followup';
             }
             const planText = (lead.targetPlan && lead.targetPlan !== 'Starter') ? ` · ${lead.targetPlan}` : '';
-            badgeText = `⭐ Dey${planText}${followUpSuffix}`;
+            badgeText = `⭐ ${advisorLabel}${planText}${followUpSuffix}`;
           }
         }
 
@@ -1750,14 +1796,34 @@ async function crawlAndExtractCompleteConversation(contactName = 'Lead') {
 
 function getActiveConversationLastLeadMessage() {
   const bubbles = Array.from(document.querySelectorAll('[id^="message-item-"], [class*="message-item"]'));
-  for (let i = bubbles.length - 1; i >= 0; i--) {
+  const incomingTexts = [];
+  for (let i = bubbles.length - 1; i >= 0 && incomingTexts.length < 5; i--) {
     const b = bubbles[i];
+    if (b.closest?.('.messenger-event-row, [is-event="true"], [data-pw*="event"], #respond-radar-widget, #radar-flash-hud')) continue;
     const cls = (b.className || '') + ' ' + (b.firstElementChild?.className || '');
-    if (!cls.includes('justify-end') && !cls.includes('items-end') && !cls.includes('flex-row-reverse')) {
+    if (!cls.includes('justify-end') && !cls.includes('items-end') && !cls.includes('flex-row-reverse') && !cls.includes('outgoing')) {
       const text = (b.innerText || '').trim();
-      if (text && text.length > 1) return text;
+      const lower = text.toLowerCase();
+      if (
+        !text || text.length <= 1 ||
+        lower.includes('flujo trabajo') ||
+        lower.includes('flujo de trabajo') ||
+        lower.includes('etapa de ciclo') ||
+        lower.includes('conversación abierta') ||
+        lower.includes('actualizado a ')
+      ) {
+        continue;
+      }
+      incomingTexts.push(text);
+      if (
+        (typeof isKingTriggerText === 'function' && isKingTriggerText(text)) ||
+        (typeof isFlashTriggerMatch === 'function' && isFlashTriggerMatch(text))
+      ) {
+        return text;
+      }
     }
   }
+  if (incomingTexts.length > 0) return incomingTexts[0];
 
   const selectedCard = document.querySelector('a.conversation-list--item[selected="true"], [data-pw="link-convo-item"][selected="true"]');
   if (selectedCard) {
@@ -1769,6 +1835,17 @@ function getActiveConversationLastLeadMessage() {
 }
 
 async function checkChatHasCleanFreshHistory(targetConversationId = null, isSalesAgent = false) {
+  const rejectWithReason = (reason, logMsg) => {
+    try {
+      if (typeof window !== 'undefined') window.__radarLastHistoryRejectReason = reason;
+    } catch (e) {}
+    if (logMsg) console.log(logMsg);
+    return false;
+  };
+  try {
+    if (typeof window !== 'undefined') window.__radarLastHistoryRejectReason = '';
+  } catch (e) {}
+
   let scrollEl = findChatScrollContainer();
   let items = [];
 
@@ -1781,17 +1858,17 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
     await new Promise(r => setTimeout(r, 25));
   }
 
-  // Si el contenedor tiene scroll previo hacia abajo, significa que hay historial previo oculto arriba.
-  if (scrollEl && (scrollEl.scrollTop > 40 || scrollEl.scrollHeight > scrollEl.clientHeight + 150)) {
+  // Solo desplazar si realmente existe scroll bajado (>40px); no tocar contenedores cortos reverse="true"
+  if (scrollEl && scrollEl.scrollTop > 40) {
     console.log(`📜 [FlashApartador] Historial previo detectado (scrollTop = ${scrollEl.scrollTop}). Desplazando arriba para inspeccionar eventos iniciales...`);
     scrollEl.scrollTop = 0;
     await new Promise(r => setTimeout(r, 60));
   }
 
-  // Panel específico de mensajes de la conversación y vista central
-  const fullConversationView = document.querySelector('[data-pw="conversation-view"], [class*="conversation-view"], main');
+  // Panel específico de mensajes de la conversación (NUNCA <main>, que incluye la lista izquierda de chats y carpetas)
+  const fullConversationView = document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [data-pw="conversation-view"], [class*="conversation-view"]');
   const chatMessagesPane = scrollEl ||
-    document.querySelector('[data-pw="conversation-messages-list"], [class*="conversation-view"] [class*="scroll"], [class*="chat-messages"]') ||
+    document.querySelector('[data-pw="messages-thread-scroll"], [data-pw="messenger-thread"], [data-pw="conversation-messages-list"], [class*="conversation-view"] [class*="scroll"], [class*="chat-messages"]') ||
     fullConversationView;
 
   if (!chatMessagesPane && !fullConversationView) {
@@ -1813,23 +1890,23 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
     chatText.includes('dutandiego') ||
     chatText.includes('1073785')
   ) {
-    console.log('🛡️ [FlashApartador] OMITIDO: Chat contiene historial o asignación a Diego Tacuri. ¡Pertenece a Diego!');
-    return false;
+    return rejectWithReason('diego', '🛡️ [FlashApartador] OMITIDO: Chat contiene historial o asignación a Diego Tacuri. ¡Pertenece a Diego!');
   }
 
   // 0.05 EXCLUSIÓN ESTRICTA POR LIFECYCLE STAGE ("Process", "Assigned", "Customer", etc.) EN LA CABECERA DEL CHAT
   // Y DETECCIÓN DE WORKFLOW RECHAZADO ("Workflow fxking nuevos leads IA - CLONE ended" sin "Assigned to Sales agent"):
   // En el caso de Alexis Carrillo (de Gabriela Moya, cerrado por auto-close el Nov 6), la cabecera tiene "✅ Process"
   // y el Workflow termina sin asignar a Sales agent porque NO es un New Lead.
-  const openHeaderEl = document.querySelector('[data-pw="conversation-header"], [class*="conversation-view"] header, [class*="chat-header"], [class*="conversation-header"]');
+  const openHeaderEl = document.querySelector('[data-pw="conversation-header"], [class*="conversation-view"] header, [class*="chat-header"], [class*="conversation-header"]') ||
+    document.querySelector('#messenger [data-pw="lbl-contact-name"]')?.closest?.('[class*="border-b"]') ||
+    null;
   if (openHeaderEl) {
     const headerStageEls = openHeaderEl.querySelectorAll('.lifecycle-variant, [class*="lifecycle"], [data-pw*="lifecycle"], .v-chip, [class*="chip"], button');
     for (const hEl of headerStageEls) {
       const hStageTxt = (hEl.innerText || hEl.textContent || '').toLowerCase().trim();
       if (hStageTxt && hStageTxt.length <= 28 && !hStageTxt.includes('new lead') && !hStageTxt.includes('nuevo')) {
         if (/\b(?:process|proceso|assigned|asignado|customer|cliente|follow|seguimiento|offer|oferta|booked|agendado|lost|perdido|vip|fu|qualified|calificado)\b/i.test(hStageTxt)) {
-          console.log(`🛡️ [FlashApartador] OMITIDO DEFINITIVO: El contacto está en Lifecycle Stage "${hStageTxt}" (no es New Lead). Pertenece a otro asesor / auto-close.`);
-          return false;
+          return rejectWithReason(`etapa ${hStageTxt}`, `🛡️ [FlashApartador] OMITIDO DEFINITIVO: El contacto está en Lifecycle Stage "${hStageTxt}" (no es New Lead). Pertenece a otro asesor / auto-close.`);
         }
       }
     }
@@ -1839,21 +1916,29 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
     !chatText.includes('assigned to sales agent by workflow') &&
     !chatText.includes('asignado a sales agent')
   ) {
-    console.log('🛡️ [FlashApartador] OMITIDO DEFINITIVO: El Workflow de Nuevos Leads terminó sin asignar a Sales Agent (Contacto antiguo en Process).');
-    return false;
+    return rejectWithReason('workflow terminado sin ia', '🛡️ [FlashApartador] OMITIDO DEFINITIVO: El Workflow de Nuevos Leads terminó sin asignar a Sales Agent (Contacto antiguo en Process).');
   }
 
+  const isRadarOverlayEl = (el) => Boolean(
+    !el ||
+    el.closest?.('#respond-radar-widget, #radar-flash-hud, #radar-live-turn-pill, #radar-sales-suggestion-box, #radar-dom-scan-modal, #radar-daily-limit-modal, #radar-admin-broadcast-modal, #radar-turn-busy-modal, #radar-permission-banner, .radar-toast, .radar-chat-badge')
+  );
+
   // 0.1 EXCLUSIÓN ESTRICTA: Detección exhaustiva de eventos de conversación cerrada / auto-close
-  // Busca tanto en el texto general como en cada pastilla/píldora/evento individual del DOM central
-  const eventPills = Array.from(document.querySelectorAll(
+  // Busca únicamente dentro del panel de conversación (EXCLUYENDO widgets, mensajes entrantes y burbujas normales)
+  const eventScopeRoot = chatMessagesPane || fullConversationView;
+  const eventPills = eventScopeRoot ? Array.from(eventScopeRoot.querySelectorAll(
     '.messenger-event-row, [is-event="true"], [data-pw*="event"], [class*="event"], ' +
     '[class*="pill"], [class*="chip"], [class*="badge"], [class*="activity"], ' +
     '[class*="system-message"], [data-pw*="system"], [class*="conversation-closed"], ' +
     '.v-chip, [class*="v-chip"]'
   )).filter(el => {
-    const r = el.getBoundingClientRect();
-    return r.left >= 280 && r.width > 20;
-  });
+    if (isRadarOverlayEl(el)) return false;
+    if (el.closest?.('[data-pw="lbl-auto-close-at"], [data-pw="link-convo-item"], .conversations-list-wrapper')) return false;
+    if (el.closest?.('[data-pw="incoming-message"]') && !el.matches?.('.messenger-event-row, [is-event="true"]') && !el.closest?.('.messenger-event-row, [is-event="true"]')) return false;
+    const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    return !r || (r.left >= 280 && r.width > 20);
+  }) : [];
 
   for (const el of eventPills) {
     const t = (el.innerText || el.textContent || '').toLowerCase().trim();
@@ -1866,8 +1951,7 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
       (typeof isTeammateName === 'function' && isTeammateName(t)) ||
       (typeof TEAMMATE_NAMES !== 'undefined' && TEAMMATE_NAMES.some(tm => tm.length >= 3 && (t.includes(`assigned to ${tm}`) || t.includes(`asignado a ${tm}`) || t.includes(`assigned this person to ${tm}`) || t.includes(`assigned this contact to ${tm}`))))
     ) {
-      console.log(`🛡️ [FlashApartador] OMITIDO: Pastilla de asignación a compañero detectada en evento ("${t}"). ¡PROHIBIDO!`);
-      return false;
+      return rejectWithReason(`evento: ${t.slice(0, 24)}`, `🛡️ [FlashApartador] OMITIDO: Pastilla de asignación a compañero detectada en evento ("${t}"). ¡PROHIBIDO!`);
     }
 
     if (
@@ -1889,8 +1973,7 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
       t.includes('conversación reabierta') ||
       t.includes('reopened')
     ) {
-      console.log(`🛡️ [FlashApartador] OMITIDO: Pastilla de conversación cerrada previa / auto-close detectada ("${t}"). Sigue perteneciendo al asesor original.`);
-      return false;
+      return rejectWithReason(`cerrado: ${t.slice(0, 24)}`, `🛡️ [FlashApartador] OMITIDO: Pastilla de conversación cerrada previa / auto-close detectada ("${t}"). Sigue perteneciendo al asesor original.`);
     }
   }
 
@@ -1912,8 +1995,7 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
     chatText.includes('conversation reopened') ||
     chatText.includes('conversación reabierta')
   ) {
-    console.log('🛡️ [FlashApartador] OMITIDO: El contacto tiene una conversación cerrada previamente en el texto del chat. Sigue perteneciendo al asesor original.');
-    return false;
+    return rejectWithReason('conversación cerrada', '🛡️ [FlashApartador] OMITIDO: El contacto tiene una conversación cerrada previamente en el texto del chat. Sigue perteneciendo al asesor original.');
   }
 
   // 1. REGLA ESTRICTA: Detección de contactos desasignados previamente por compañeros
@@ -1927,13 +2009,16 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
     chatText.includes('desasignado por') ||
     (chatText.includes('desasignó') && !chatText.includes('desasignar'))
   ) {
-    console.log('⏩ [FlashApartador] OMITIDO: El contacto fue desasignado previamente (lead descartado por un asesor).');
-    return false;
+    return rejectWithReason('desasignado previo', '⏩ [FlashApartador] OMITIDO: El contacto fue desasignado previamente (lead descartado por un asesor).');
   }
+
+  const crawlerSelfSession = (typeof window !== 'undefined' && window.__radarSessionUserName ? window.__radarSessionUserName : '').trim().toLowerCase();
+  const crawlerSelfFirstEv = crawlerSelfSession.split(/\s+/)[0] || '';
 
   // 2. Detección universal de asignaciones o desasignaciones de compañeros de la lista
   if (typeof TEAMMATE_NAMES !== 'undefined') {
     for (const tm of TEAMMATE_NAMES) {
+      if (crawlerSelfSession && (crawlerSelfSession.includes(tm) || (tm.length >= 4 && tm === crawlerSelfFirstEv))) continue;
       if (tm.length >= 3) {
         if (
           chatText.includes(`asignado a ${tm}`) ||
@@ -1947,44 +2032,80 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
           chatText.includes(`${tm} unassigned`) ||
           chatText.includes(`${tm} desasignó`)
         ) {
-          console.log(`⏩ [FlashApartador] OMITIDO: Historial contiene interacción previa con compañero "${tm}".`);
-          return false;
+          return rejectWithReason(`asignado a ${tm}`, `⏩ [FlashApartador] OMITIDO: Historial contiene interacción previa con compañero "${tm}".`);
         }
       }
     }
   }
 
-  // 3. Detección universal de asignaciones a cualquier asesor que NO sea Daniela Tacuri ni Sales Agent
+  // 3. Detección universal de asignaciones a cualquier asesor que NO sea la cuenta activa ni Sales Agent
   // Captura formatos: "assigned to X", "assigned this person to X", "asignó a esta persona a X", etc.
   const assignRegex = /(?:assigned(?:\s+this\s+(?:person|contact|conversation))?\s+to|asignado\s+a|asignó(?:\s+a\s+esta\s+persona|\s+este\s+contacto)?\s+a)\s+([a-záéíóúñ]+(?:\s+[a-záéíóúñ]+){0,3})/gi;
   let assignMatch;
   while ((assignMatch = assignRegex.exec(chatText)) !== null) {
     const assignee = assignMatch[1].trim().toLowerCase();
+    const isSelfEventAssignee = crawlerSelfSession && (
+      assignee.includes(crawlerSelfSession) ||
+      (crawlerSelfFirstEv.length >= 4 && assignee.includes(crawlerSelfFirstEv))
+    );
     if (
+      !isSelfEventAssignee &&
       !assignee.includes('daniela tacuri') &&
       !assignee.includes('sales agent') &&
+      !assignee.includes('ai agent') &&
+      !assignee.includes('agente ia') &&
+      !assignee.includes('agente de ia') &&
+      !assignee.includes('asistente ia') &&
+      !assignee.includes('bot') &&
       !assignee.includes('you') &&
       !assignee.includes('ti') &&
       !assignee.includes('sin asignar')
     ) {
-      console.log(`⏩ [FlashApartador] OMITIDO: Historial contiene asignación previa a compañero ("${assignee}").`);
-      return false;
+      return rejectWithReason(`asignado a ${assignee}`, `⏩ [FlashApartador] OMITIDO: Historial contiene asignación previa a compañero ("${assignee}").`);
     }
   }
 
-  // 3.1 CANDADO DE CONVERSACIÓN ACTIVA: Detección de mensajes salientes previos de asesores humanos (burbujas azules)
-  const outgoingBubbles = Array.from(chatMessagesPane?.querySelectorAll(
-    '[class*="justify-end"], [class*="items-end"], [class*="flex-row-reverse"], ' +
-    '[class*="message--sent"], [class*="traffic--outgoing"], [traffic="outgoing"], [data-pw*="outgoing"]'
-  ) || []).filter(b => !b.closest('.messenger-event-row, [is-event="true"], [data-pw*="event"]'));
+  const hasAsumirNow = typeof findAsumirButton === 'function' && !!findAsumirButton();
+  const isSalesAgentExclusive = !!isSalesAgent || hasAsumirNow;
 
+  const isTrueOutgoingNode = (b) => {
+    if (!b) return false;
+    if (b.closest?.('.messenger-event-row, [is-event="true"], [data-pw*="event"], [data-pw="incoming-message"], .v-chip')) return false;
+    if (b.matches?.('[data-pw="incoming-message"], .v-chip')) return false;
+    if (b.querySelector?.('.messenger-event-row, [is-event="true"]')) return false;
+    const bCls = typeof b.className === 'string' ? b.className : '';
+    if (bCls.includes('justify-start') && !bCls.includes('justify-end')) return false;
+    return true;
+  };
+
+  // 3.1 CANDADO DE CONVERSACIÓN ACTIVA: Detección de mensajes salientes previos de asesores humanos (burbujas azules)
+  // NOTA: NO incluir [class*="items-end"] ni [class*="flex-row-reverse"] porque Respond.io los usa en [data-pw="incoming-message"] y v-chip
+  const outgoingBubbles = Array.from(chatMessagesPane?.querySelectorAll(
+    '[data-pw="outgoing-message"], [class*="justify-end"], ' +
+    '[class*="message--sent"], [class*="traffic--outgoing"], [traffic="outgoing"], [data-pw*="outgoing"], [class*="bubble-outgoing"]'
+  ) || []).filter(isTrueOutgoingNode);
+
+  let activeSalesBotOutgoingCount = 0;
   for (const b of outgoingBubbles) {
     const text = (b.innerText || '').toLowerCase().trim();
+    if (!text || text.length <= 1) continue;
+    // Si está en curso SOLO con Sales Agent / Agente IA sin asignaciones humanas previas, tolerar respuestas automáticas del bot para poder hacer Asumir
+    if (
+      isSalesAgentExclusive &&
+      activeSalesBotOutgoingCount < 3 &&
+      !text.includes('vip') &&
+      !text.includes('broker') &&
+      !text.includes('hfm') &&
+      !text.includes('150') &&
+      !text.includes('señales')
+    ) {
+      activeSalesBotOutgoingCount++;
+      continue;
+    }
     // Si la burbuja contiene texto de pitch o explicación de un asesor (no el saludo inicial del bot)
     if (text.length > 50 || text.includes('vip') || text.includes('broker') || text.includes('hfm') || text.includes('150') || text.includes('señales') || text.includes('traders')) {
       if (!text.includes('¿qué edad tienes y en qué país vives') && !text.includes('de donde eres y qué edad')) {
-        console.log(`🛡️ [FlashApartador] OMITIDO: Chat contiene mensaje saliente previo de un asesor ("${text.slice(0, 40)}..."). ¡Ya está en conversación!`);
-        return false;
+        return rejectWithReason('mensaje saliente previo', `🛡️ [FlashApartador] OMITIDO: Chat contiene mensaje saliente previo de un asesor ("${text.slice(0, 40)}..."). ¡Ya está en conversación!`);
       }
     }
   }
@@ -1999,24 +2120,28 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-  const systemDateDividers = Array.from(document.querySelectorAll(
+  const dateScopeRoot = chatMessagesPane || fullConversationView;
+  const isNonChatBubbleDateEl = (el) => {
+    if (isRadarOverlayEl(el)) return false;
+    if (el.closest?.('[data-pw="lbl-auto-close-at"], [data-pw="link-convo-item"], .conversations-list-wrapper')) return false;
+    if (el.closest?.('[data-pw="incoming-message"]') && !el.matches?.('.messenger-event-row, [is-event="true"], time') && !el.closest?.('.messenger-event-row, [is-event="true"]')) return false;
+    const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    return !r || r.left >= 280;
+  };
+  const systemDateDividers = dateScopeRoot ? Array.from(dateScopeRoot.querySelectorAll(
     '.date-divider, [class*="date-divider"], [class*="divider-text"], [data-pw*="date-divider"], ' +
     '.messenger-event-row, [is-event="true"], [data-pw*="event"], ' +
     '[class*="sticky"] .v-chip, [class*="sticky"] [class*="chip"], .feature-variant, [class*="rounded-modal"], ' +
     '[class*="date"], [class*="chip"], [class*="badge"], [class*="pill"], [class*="divider"], [class*="separator"], ' +
-    'time, [data-pw*="time"], [class*="text-caption"], [class*="caption"], [class*="rounded"]'
-  )).filter(el => {
-    const r = el.getBoundingClientRect();
-    return r.left >= 280;
-  });
+    'time, [data-pw*="time"]'
+  )).filter(isNonChatBubbleDateEl) : [];
 
-  const allShortPills = Array.from(document.querySelectorAll('.messenger-event-row *, [data-pw*="event"] *, [class*="pill"], [class*="chip"], [class*="date-divider"] *')).filter(el => {
-    if (el.children.length > 2) return false;
-    const r = el.getBoundingClientRect();
-    if (r.left < 280) return false;
+  const allShortPills = dateScopeRoot ? Array.from(dateScopeRoot.querySelectorAll('.messenger-event-row *, [data-pw*="event"] *, [class*="pill"], [class*="chip"], [class*="date-divider"] *')).filter(el => {
+    if (!isNonChatBubbleDateEl(el)) return false;
+    if (el.children && el.children.length > 2) return false;
     const t = (el.innerText || '').trim();
     return t.length >= 3 && t.length <= 40;
-  });
+  }) : [];
 
   const elementsToCheckForDates = Array.from(new Set([...systemDateDividers, ...allShortPills]));
 
@@ -2036,8 +2161,7 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
       divText.includes('last week') ||
       divText.includes('semana pasada')
     ) {
-      console.log(`⏩ [FlashApartador] OMITIDO: Divisor de fecha pasada en el historial ("${divText}").`);
-      return false;
+      return rejectWithReason(`fecha ${divText.slice(0, 18)}`, `⏩ [FlashApartador] OMITIDO: Divisor de fecha pasada en el historial ("${divText}").`);
     }
 
     let dMatch;
@@ -2053,8 +2177,7 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
         }
         const targetD = new Date(yNum, mIdx, dNum);
         if (targetD < todayStart) {
-          console.log(`⏩ [FlashApartador] OMITIDO: Divisor con fecha pasada confirmada en el historial: "${dMatch[0]}"`);
-          return false;
+          return rejectWithReason(`fecha ${dMatch[0]}`, `⏩ [FlashApartador] OMITIDO: Divisor con fecha pasada confirmada en el historial: "${dMatch[0]}"`);
         }
       }
     }
@@ -2064,13 +2187,13 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
   // NOTA CRÍTICA: Inspecciona SIEMPRE las burbujas salientes. Jamás saltar con isSalesAgent,
   // porque un lead reciclado que pertenecía a Rodolfo o Diego pudo haber activado un workflow hoy.
   const outgoingElements = Array.from(chatMessagesPane.querySelectorAll(
-    '[class*="justify-end"], [class*="items-end"], [class*="flex-row-reverse"], ' +
+    '[data-pw="outgoing-message"], [class*="justify-end"], ' +
     '[class*="message--sent"], [class*="status--sent"], [class*="status--delivered"], [class*="status--read"], ' +
-    '[data-pw*="message-outgoing"], [class*="bubble-outgoing"]'
-  ));
+    '[data-pw*="outgoing"], [data-pw*="message-outgoing"], [class*="bubble-outgoing"]'
+  )).filter(isTrueOutgoingNode);
 
+    let salesBotRepliesAllowed = 0;
   for (const el of outgoingElements) {
-    if (el.closest('.messenger-event-row, [is-event="true"], [data-pw*="event"]')) continue;
     const t = (el.innerText || '').toLowerCase().trim();
     if (!t || t.length <= 1) continue;
 
@@ -2108,14 +2231,22 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
 
     if (isBotWorkflowNotice) continue;
 
+    if (isSalesAgentExclusive && salesBotRepliesAllowed < 3 && !t.includes('vip') && !t.includes('broker') && !t.includes('hfm') && !t.includes('150')) {
+      salesBotRepliesAllowed++;
+      continue;
+    }
+
     // Cualquier mensaje saliente real de asesor significa que el lead ya fue atendido
-    console.log(`⏩ [FlashApartador] OMITIDO: Mensaje saliente previo de asesor detectado en chat: "${t.slice(0, 50)}"`);
-    return false;
+    return rejectWithReason(`saliente: ${t.slice(0, 20)}`, `⏩ [FlashApartador] OMITIDO: Mensaje saliente previo de asesor detectado en chat: "${t.slice(0, 50)}"`);
   }
 
-  // 4. Exclusión de compañeros humanos asignados previamente en la cronología
+  // 4. Exclusión de compañeros humanos asignados previamente en la cronología (con límite de palabra en eventos)
+  const eventsOnlyText = eventPills.map(el => (el.innerText || el.textContent || '').toLowerCase()).join(' ');
   for (const banned of TEAMMATE_NAMES) {
+    if (crawlerSelfSession && (crawlerSelfSession.includes(banned) || (banned.length >= 4 && banned === crawlerSelfFirstEv))) continue;
     if (banned.length >= 3) {
+      const escBanned = banned.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const evTargetRe = new RegExp(`\\b(?:to|a)\\s+${escBanned}\\b`, 'i');
       if (
         chatText.includes(`asignado a ${banned}`) ||
         chatText.includes(`assigned to ${banned}`) ||
@@ -2127,11 +2258,9 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
         chatText.includes(`${banned} asignó`) ||
         chatText.includes(`${banned} unassigned`) ||
         chatText.includes(`${banned} desasignó`) ||
-        chatText.includes(`to ${banned}`) ||
-        chatText.includes(`a ${banned}`)
+        (eventsOnlyText && evTargetRe.test(eventsOnlyText))
       ) {
-        console.log(`⏩ [FlashApartador] OMITIDO: Asignación o interacción previa con compañero "${banned}".`);
-        return false;
+        return rejectWithReason(`compañero ${banned}`, `⏩ [FlashApartador] OMITIDO: Asignación o interacción previa con compañero "${banned}".`);
       }
     }
   }
@@ -2183,9 +2312,8 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
     if (parsed && parsed.sender === 'Asesor') {
       const pText = (parsed.text || '').toLowerCase();
       const isKnownBot = pText.includes('vi tu comentario') || pText.includes('responde a este mensaje') || pText.includes('palabra king') || pText.includes('qué edad tienes');
-      if (!isKnownBot) {
-        console.log('⏩ [FlashApartador] OMITIDO: Burbuja saliente de asesor detectada:', parsed.text);
-        return false;
+      if (!isKnownBot && !(isSalesAgentExclusive && !pText.includes('vip') && !pText.includes('broker') && !pText.includes('hfm') && !pText.includes('150') && nonSystemBubbleCount <= 5)) {
+        return rejectWithReason('burbuja asesor', `⏩ [FlashApartador] OMITIDO: Burbuja saliente de asesor detectada: ${parsed.text}`);
       }
     }
   }
@@ -2196,8 +2324,7 @@ async function checkChatHasCleanFreshHistory(targetConversationId = null, isSale
 
   // En un lead King totalmente nuevo, no puede haber más de 5 burbujas reales acumuladas
   if (nonSystemBubbleCount >= 6) {
-    console.log(`⏩ [FlashApartador] OMITIDO: Conversación acumulada con ${nonSystemBubbleCount} mensajes (no es lead nuevo de primer contacto).`);
-    return false;
+    return rejectWithReason(`${nonSystemBubbleCount} burbujas`, `⏩ [FlashApartador] OMITIDO: Conversación acumulada con ${nonSystemBubbleCount} mensajes (no es lead nuevo de primer contacto).`);
   }
 
   return true;

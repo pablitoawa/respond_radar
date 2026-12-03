@@ -2,6 +2,93 @@
 const MAX_NAME_WINDOW_MS = 3 * 60 * 1000;
 const DEFAULT_FLASH_GREETING = "Hola, cómo estás? De donde eres y qué edad tienes?";
 var FLASH_GREETING_MESSAGE = DEFAULT_FLASH_GREETING;
+var radarApartadorMode = 'flash';
+var radarHumanAgileSeconds = 3.0;
+var radarGlobalTurnState = { activeLock: null, config: null, userRule: null, broadcast: null, serverNowMs: Date.now() };
+
+function normalizeRadarAgileSeconds(raw) {
+  const num = parseFloat(String(raw ?? '').replace(',', '.').trim());
+  if (!Number.isFinite(num) || num <= 0) return 3.0;
+  const clamped = Math.min(15.0, Math.max(0.8, num));
+  return Math.round(clamped * 10) / 10;
+}
+
+function getRadarHumanAgileSeconds() {
+  try {
+    if (typeof radarHumanAgileSeconds === 'number' && Number.isFinite(radarHumanAgileSeconds) && radarHumanAgileSeconds > 0) {
+      return normalizeRadarAgileSeconds(radarHumanAgileSeconds);
+    }
+  } catch (e) {}
+  try {
+    const lsSec = localStorage.getItem('__radar_agile_seconds');
+    if (lsSec) return normalizeRadarAgileSeconds(lsSec);
+  } catch (e) {}
+  return 3.0;
+}
+
+function setRadarHumanAgileSecondsLocal(nextSeconds, persist = true) {
+  const clean = normalizeRadarAgileSeconds(nextSeconds);
+  radarHumanAgileSeconds = clean;
+  try {
+    localStorage.setItem('__radar_agile_seconds', String(clean));
+    sessionStorage.setItem('__radar_agile_seconds', String(clean));
+  } catch (e) {}
+  if (persist) {
+    try {
+      if (typeof safeStorageSet === 'function') {
+        safeStorageSet({ radarHumanAgileSeconds: clean });
+      } else if (chrome?.storage?.local) {
+        chrome.storage.local.set({ radarHumanAgileSeconds: clean });
+      }
+    } catch (e) {}
+  }
+  return clean;
+}
+
+const RADAR_APARTADOR_MODES = {
+  flash: {
+    id: 'flash',
+    shortLabel: 'Flash',
+    label: 'Flash (0ms)',
+    badgeText: '⚡ Flash',
+    isHuman: false
+  },
+  human_agile: {
+    id: 'human_agile',
+    shortLabel: 'Humano Ágil',
+    label: 'Humano · Ágil (3.0s)',
+    badgeText: '🧑 Humano Ágil (3.0s)',
+    isHuman: true
+  }
+};
+
+function normalizeRadarApartadorMode(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (m === 'human_agile' || m === 'agile' || m === 'human_natural' || m === 'natural' || m === 'human') return 'human_agile';
+  return 'flash';
+}
+
+function getRadarApartadorModeMeta(mode) {
+  const norm = normalizeRadarApartadorMode(mode || radarApartadorMode);
+  if (norm === 'human_agile') {
+    const secStr = getRadarHumanAgileSeconds().toFixed(1);
+    return {
+      id: 'human_agile',
+      shortLabel: 'Humano Ágil',
+      label: `Humano · Ágil (${secStr}s)`,
+      badgeText: `🧑 Humano Ágil (${secStr}s)`,
+      isHuman: true
+    };
+  }
+  return RADAR_APARTADOR_MODES[norm] || RADAR_APARTADOR_MODES.flash;
+}
+
+try {
+  const lsMode = localStorage.getItem('__radar_apartador_mode');
+  if (lsMode) radarApartadorMode = normalizeRadarApartadorMode(lsMode);
+  const lsSec = localStorage.getItem('__radar_agile_seconds');
+  if (lsSec) radarHumanAgileSeconds = normalizeRadarAgileSeconds(lsSec);
+} catch (e) {}
 const VIP_TARGET_CHAT_IDS = [
   "548074609",
   "551846513",
@@ -43,17 +130,225 @@ const TEAMMATE_SHORT_REGEX = [
   /\bmoya\b/i
 ];
 
-function isTeammateName(text) {
-  if (!text) return false;
-  const s = text.toLowerCase().trim();
-  if (s.includes('daniela tacuri') || (s.includes('daniela') && !s.includes('moya'))) {
+function isRadarAdminEditionCore() {
+  try {
+    const manifestName = (chrome?.runtime?.getManifest?.()?.name || '').toLowerCase();
+    return manifestName ? !manifestName.includes('standalone') : false;
+  } catch (e) {
     return false;
   }
+}
+
+function getRadarDisplayAdvisorName() {
+  try {
+    if (typeof radarOperatorName === 'string' && radarOperatorName.trim()) {
+      return radarOperatorName.trim();
+    }
+  } catch (e) {}
+  try {
+    const lsName = (localStorage.getItem('__radar_operator_name') || '').trim();
+    if (lsName) return lsName;
+  } catch (e) {}
+  return isRadarAdminEditionCore() ? 'Dey' : 'Mío';
+}
+
+function decodeJwtPayloadSafe(tokenStr) {
+  try {
+    const raw = String(tokenStr || '').replace(/^"|"$/g, '').trim();
+    const parts = raw.split('.');
+    if (parts.length < 2 || !parts[1]) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    if (typeof atob !== 'function') return null;
+    const bin = atob(pad);
+    let jsonStr = bin;
+    try {
+      if (typeof TextDecoder === 'function') {
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        jsonStr = new TextDecoder('utf-8').decode(bytes);
+      }
+    } catch (e2) {}
+    const parsed = JSON.parse(jsonStr);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function doesTextMatchSelfCandidate(fullLower, candidateRaw) {
+  const s = String(fullLower || '').toLowerCase().trim();
+  const cand = String(candidateRaw || '').toLowerCase().trim();
+  if (!s || cand.length < 3 || cand.includes('diego')) return false;
+  if (s.includes(cand)) return true;
+  const first = cand.split(/\s+/)[0] || '';
+  if (
+    first.length >= 4 &&
+    !first.startsWith('diego') &&
+    !first.startsWith('admin') &&
+    !(first === 'daniela' && s.includes('moya')) &&
+    s.includes(first)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isStaticProtectedTeammateLabel(label) {
+  const s = String(label || '').toLowerCase().trim();
+  if (!s) return false;
   for (const name of TEAMMATE_NAMES) {
     if (s.includes(name)) return true;
   }
   return TEAMMATE_SHORT_REGEX.some(re => re.test(s));
 }
+
+function getRespondSelfIdentity() {
+  const verifiedSeatList = [];
+  const verifiedSeatSeen = new Set();
+  const addVerifiedSeat = (raw) => {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    const lower = clean.toLowerCase();
+    if (!lower || lower.length < 3 || lower.includes('diego')) return;
+    if (verifiedSeatSeen.has(lower)) return;
+    verifiedSeatSeen.add(lower);
+    verifiedSeatList.push({ raw: clean, lower });
+  };
+
+  let detectedUserId = '';
+  try {
+    if (typeof window !== 'undefined') {
+      if (window.__radarSessionUserId) detectedUserId = String(window.__radarSessionUserId);
+      if (window.__radarSessionUserName) addVerifiedSeat(window.__radarSessionUserName);
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof apiSessionState === 'object' && apiSessionState && apiSessionState.lastUpdated > 0) {
+      if (apiSessionState.userName) addVerifiedSeat(apiSessionState.userName);
+      if (!detectedUserId && apiSessionState.userId && apiSessionState.userId !== '76248775') {
+        detectedUserId = String(apiSessionState.userId);
+      }
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      const rawSess = sessionStorage.getItem('__radar_api_session');
+      if (rawSess) {
+        const parsed = JSON.parse(rawSess);
+        if (parsed && parsed.userName) addVerifiedSeat(parsed.userName);
+        if (!detectedUserId && parsed && parsed.userId) detectedUserId = String(parsed.userId);
+      }
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      const rawTraits = localStorage.getItem('ajs_user_traits');
+      if (rawTraits) {
+        const traits = JSON.parse(rawTraits);
+        if (traits && typeof traits === 'object') {
+          addVerifiedSeat(traits.name || traits.fullName);
+          if (traits.firstName || traits.lastName) {
+            addVerifiedSeat([traits.firstName, traits.lastName].filter(Boolean).join(' '));
+          }
+          if (!detectedUserId && (traits.id || traits.userId)) {
+            detectedUserId = String(traits.id || traits.userId);
+          }
+        }
+      }
+      const rawIdToken = localStorage.getItem('ID_TOKEN');
+      if (rawIdToken) {
+        const payload = decodeJwtPayloadSafe(rawIdToken);
+        if (payload) {
+          addVerifiedSeat(payload.name);
+          if (payload.given_name || payload.family_name) {
+            addVerifiedSeat([payload.given_name, payload.family_name].filter(Boolean).join(' '));
+          }
+          if (!detectedUserId && (payload.sub || payload.userId || payload.user_id)) {
+            detectedUserId = String(payload.userId || payload.user_id || payload.sub);
+          }
+        }
+      }
+    }
+  } catch (e) {}
+
+  const seatList = [...verifiedSeatList];
+  if (verifiedSeatList.length === 0) {
+    try {
+      const claimed = typeof window !== 'undefined' ? String(window.__radarLastSelfAssignedLabel || '').replace(/\s+/g, ' ').trim() : '';
+      const claimedLower = claimed.toLowerCase();
+      if (
+        claimedLower.length >= 3 &&
+        !claimedLower.includes('diego') &&
+        !isStaticProtectedTeammateLabel(claimedLower)
+      ) {
+        seatList.push({ raw: claimed, lower: claimedLower });
+      }
+    } catch (e) {}
+  }
+
+  let opRaw = '';
+  try {
+    opRaw = String(
+      (typeof radarOperatorName === 'string' && radarOperatorName) ||
+      (typeof localStorage !== 'undefined' && localStorage && localStorage.getItem('__radar_operator_name')) ||
+      ''
+    ).replace(/\s+/g, ' ').trim();
+  } catch (e) {}
+  const opLower = opRaw.toLowerCase();
+
+  const seatNames = seatList.map(x => x.lower);
+  const allSelfSet = new Set(seatNames);
+  if (opLower.length >= 3 && !opLower.includes('diego')) {
+    allSelfSet.add(opLower);
+  }
+  const seatName = seatList[0]?.raw || '';
+  const isCustomRespondSeat = seatNames.length > 0 && !seatNames.some(n => n.includes('daniela'));
+
+  return {
+    primaryName: seatName || opRaw,
+    seatName,
+    seatNames,
+    operatorName: opRaw,
+    allSelfNames: Array.from(allSelfSet),
+    userId: detectedUserId,
+    isCustomRespondSeat
+  };
+}
+
+function isTeammateName(text) {
+  if (!text) return false;
+  const s = String(text).toLowerCase().trim();
+  const identity = getRespondSelfIdentity();
+
+  for (const selfCand of identity.seatNames) {
+    if (doesTextMatchSelfCandidate(s, selfCand)) return false;
+  }
+  if (identity.operatorName && doesTextMatchSelfCandidate(s, identity.operatorName)) {
+    return false;
+  }
+
+  if (s.includes('daniela tacuri') || (s.includes('daniela') && !s.includes('moya'))) {
+    return identity.isCustomRespondSeat ? true : false;
+  }
+  return isStaticProtectedTeammateLabel(s);
+}
+
+try {
+  const initialSelfIdentity = getRespondSelfIdentity();
+  if (initialSelfIdentity.seatName && !window.__radarSessionUserName) {
+    window.__radarSessionUserName = initialSelfIdentity.seatName;
+  }
+  if (initialSelfIdentity.userId && !window.__radarSessionUserId) {
+    window.__radarSessionUserId = initialSelfIdentity.userId;
+  }
+  window.addEventListener('RADAR_API_SESSION_UPDATED', (e) => {
+    if (e?.detail?.userName) window.__radarSessionUserName = e.detail.userName;
+    if (e?.detail?.userId) window.__radarSessionUserId = String(e.detail.userId);
+  });
+} catch (e) {}
 
 const LEAD_PROCESS_STAGES = [
   { id: '150', label: '150 ✅', icon: '✅', color: '#10b981' },
@@ -149,6 +444,7 @@ function getFollowUpStatus(dateStr) {
 }
 
 var watchedLeads = {};
+var radarOperatorName = '';
 var phraseTrackedLeads = {};
 var autoAssignQueue = {};
 var dismissedLeads = {};
@@ -247,6 +543,11 @@ var flashApartadorState = {
   active: false,
   get running() { return this.active; },
   set running(v) { this.active = !!v; },
+  mode: radarApartadorMode || 'flash',
+  dailyLimitMinutes: 0,
+  dailyUsedBeforeSessionMs: 0,
+  dailyBudgetAtStartMs: 0,
+  sessionStartedServerMs: 0,
   timerId: null,
   apartadosCount: 0,
   scannedCount: 0,
@@ -589,11 +890,42 @@ function estimateChatAgeDays(timeStr) {
 
 async function loadStoredData() {
   try {
-    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled']);
+    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled', 'radarOperatorName', 'radarApartadorMode', 'radarHumanAgileSeconds']);
     watchedLeads = data.watchedLeads || {};
     phraseTrackedLeads = data.phraseTrackedLeads || {};
     autoAssignQueue = data.autoAssignQueue || {};
     dismissedLeads = data.dismissedLeads || {};
+    try {
+      const storageOp = typeof data.radarOperatorName === 'string' ? data.radarOperatorName.trim() : '';
+      const lsOp = (localStorage.getItem('__radar_operator_name') || '').trim();
+      if (storageOp) {
+        radarOperatorName = storageOp;
+        if (lsOp !== storageOp) localStorage.setItem('__radar_operator_name', storageOp);
+      } else if (lsOp) {
+        radarOperatorName = lsOp;
+        safeStorageSet({ radarOperatorName: lsOp });
+      }
+    } catch (e) {}
+    try {
+      const storageMode = typeof data.radarApartadorMode === 'string' ? data.radarApartadorMode.trim() : '';
+      const lsMode = (localStorage.getItem('__radar_apartador_mode') || '').trim();
+      const resolvedMode = normalizeRadarApartadorMode(storageMode || lsMode || 'flash');
+      radarApartadorMode = resolvedMode;
+      flashApartadorState.mode = resolvedMode;
+      localStorage.setItem('__radar_apartador_mode', resolvedMode);
+      sessionStorage.setItem('__radar_apartador_mode', resolvedMode);
+      if (!storageMode && lsMode) safeStorageSet({ radarApartadorMode: resolvedMode });
+      window.dispatchEvent(new CustomEvent('RADAR_SET_APARTADOR_MODE', { detail: { mode: resolvedMode } }));
+    } catch (e) {}
+    try {
+      const hasStorageSec = data.radarHumanAgileSeconds !== undefined && data.radarHumanAgileSeconds !== null && String(data.radarHumanAgileSeconds).trim() !== '';
+      const lsSec = (localStorage.getItem('__radar_agile_seconds') || '').trim();
+      const resolvedSec = normalizeRadarAgileSeconds(hasStorageSec ? data.radarHumanAgileSeconds : (lsSec || 3.0));
+      radarHumanAgileSeconds = resolvedSec;
+      localStorage.setItem('__radar_agile_seconds', String(resolvedSec));
+      sessionStorage.setItem('__radar_agile_seconds', String(resolvedSec));
+      if (!hasStorageSec && lsSec) safeStorageSet({ radarHumanAgileSeconds: resolvedSec });
+    } catch (e) {}
     if (data.bridgeOnline !== undefined) isBridgeOnline = !!data.bridgeOnline;
     if (data.keyboardNavigationEnabled !== undefined) keyboardNavigationEnabled = !!data.keyboardNavigationEnabled;
     if (data.planPricesConfig) {

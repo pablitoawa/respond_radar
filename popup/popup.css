@@ -2290,6 +2290,45 @@ input, select, textarea, button {
   font-weight: 700;
 }
 
+.popup-agile-time-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.popup-agile-time-lbl {
+  font-size: 10.5px;
+  color: #a7f3d0;
+  font-weight: 600;
+}
+
+.popup-agile-sec-input {
+  width: 48px;
+  padding: 2px 4px;
+  border-radius: 5px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: #0b0f17;
+  color: #ecfdf5;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  outline: none;
+}
+
+.popup-agile-sec-input:focus {
+  border-color: #34d399;
+}
+
+.popup-agile-time-unit {
+  font-size: 10.5px;
+  color: #6ee7b7;
+  font-weight: 700;
+}
+
 .setting-val-chip {
   background: #1e293b;
   border: 1px solid var(--border-subtle);
@@ -2609,4 +2648,43 @@ kbd {
 
 .hidden {
   display: none !important;
+}
+
+.operator-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.perm-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.perm-check-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.status-pill-tag.error {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.perm-diagnostic-hint {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+  font-size: 10.5px;
+  line-height: 1.4;
 }

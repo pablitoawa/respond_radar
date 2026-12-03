@@ -2864,12 +2864,13 @@
   background: #0f172a;
   border: 1px solid #24304f;
   box-shadow: 0 16px 36px -4px rgba(0, 0, 0, 0.7), 0 0 0 1px #24304f;
-  border-radius: 12px;
-  padding: 13px 16px;
+  border-radius: 11px;
+  padding: 10px 12px;
   color: #f8fafc;
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  min-width: 310px;
-  max-width: 390px;
+  width: 288px;
+  min-width: 276px;
+  max-width: 300px;
   animation: radarSlideInLinear 0.22s cubic-bezier(0.16, 1, 0.3, 1);
   user-select: none;
 }
@@ -2890,7 +2891,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 7px;
 }
 
 .radar-flash-title-wrap {
@@ -2932,6 +2933,8 @@
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .radar-flash-running-badge {
@@ -2964,7 +2967,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 .radar-operator-chip {
@@ -3137,9 +3140,9 @@
   justify-content: space-around;
   background: #131b2e;
   border: 1px solid #1e293b;
-  padding: 8px 12px;
+  padding: 6px 10px;
   border-radius: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 7px;
 }
 
 .radar-flash-stat {
@@ -3193,12 +3196,12 @@
 }
 
 .radar-flash-status-text {
-  font-size: 11px;
+  font-size: 10.5px;
   color: #cbd5e1;
   background: #0b0f17;
-  padding: 6px 10px;
+  padding: 5px 8px;
   border-radius: 6px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4219,6 +4222,293 @@ div:has(> [data-testid="ai-credit-banner"]),
 }
 .radar-video-menu-item.error .rvm-meta {
   color: #f87171 !important;
+}
+
+/* =========================================================================
+   Indicador en Vivo del Modo Activo en Respond.io + Modos Flash / Humano
+   ========================================================================= */
+.radar-live-turn-pill {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 999990;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  color: #f8fafc;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.radar-live-turn-pill:hover {
+  transform: translateX(-50%) translateY(-1px);
+  border-color: #38bdf8;
+}
+
+.radar-live-turn-pill.is-human {
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+.radar-live-turn-pill .radar-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 8px #10b981;
+  animation: radarPulseLinear 1.6s infinite ease-in-out;
+}
+
+.radar-live-turn-pill .radar-live-mode-tag {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.radar-live-turn-pill.is-human .radar-live-mode-tag {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+}
+
+.radar-live-turn-pill .radar-live-quota {
+  color: #fde68a;
+  font-size: 10.5px;
+}
+
+.radar-flash-hud.mode-human {
+  border-color: rgba(16, 185, 129, 0.55);
+  box-shadow: 0 16px 36px -4px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(16, 185, 129, 0.35);
+}
+
+.radar-hud-daily-chip {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+}
+
+.radar-hud-daily-chip.warn-low {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.radar-hud-daily-chip.warn-critical {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fecaca;
+}
+
+.radar-hud-mode-switcher {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+  margin-bottom: 5px;
+}
+
+.radar-hud-agile-time-row,
+.rf-agile-time-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 8px;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+
+.radar-agile-time-lbl,
+.rf-agile-time-lbl {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #a7f3d0;
+  white-space: nowrap;
+}
+
+.radar-agile-time-ctrl,
+.rf-agile-time-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.radar-agile-sec-input,
+.rf-agile-sec-input {
+  width: 52px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(15, 23, 42, 0.9);
+  color: #ecfdf5;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  outline: none;
+}
+
+.radar-agile-sec-input:focus,
+.rf-agile-sec-input:focus {
+  border-color: #34d399;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22);
+}
+
+.radar-agile-time-unit,
+.rf-agile-time-unit {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #6ee7b7;
+}
+
+.radar-mode-pill {
+  padding: 4px 5px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(30, 41, 59, 0.72);
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.radar-mode-pill:hover:not(:disabled) {
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.radar-mode-pill.active[data-mode="flash"] {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+.radar-mode-pill.active[data-mode^="human"] {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: #10b981;
+  color: #d1fae5;
+}
+
+.radar-mode-pill.is-locked,
+.radar-mode-pill:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.radar-hud-forced-note {
+  font-size: 10px;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 6px;
+  padding: 3px 8px;
+  margin-bottom: 8px;
+  text-align: center;
+}
+
+.rf-live-turn-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-size: 10.5px;
+  color: #cbd5e1;
+  margin-bottom: 7px;
+}
+
+.rf-live-turn-chip.busy {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  color: #fde68a;
+}
+
+.rf-live-turn-chip.mine {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.1);
+  color: #a7f3d0;
+}
+
+.rf-mode-pills-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+  margin-bottom: 7px;
+}
+
+.rf-mode-pill {
+  padding: 5px 4px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  background: rgba(30, 41, 59, 0.78);
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.14s ease;
+}
+
+.rf-mode-pill.active[data-mode="flash"] {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+.rf-mode-pill.active[data-mode^="human"] {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: #10b981;
+  color: #d1fae5;
+}
+
+.rf-mode-pill:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.rf-apartador-dual-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.rf-apartador-dual-row .rf-tool-btn {
+  justify-content: center;
+  padding: 7px 6px;
+  font-size: 11px;
+  margin-bottom: 0 !important;
+}
+
+.rf-tool-btn.rf-btn-human {
+  border-color: rgba(16, 185, 129, 0.4) !important;
+  color: #6ee7b7 !important;
+}
+
+.rf-tool-btn.rf-btn-human:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.16) !important;
+  border-color: #10b981 !important;
 }
 
 
