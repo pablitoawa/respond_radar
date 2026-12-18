@@ -156,23 +156,29 @@ function updateWidgetUI() {
   const { spaceId, conversationId } = parseCurrentUrl();
   const count = Object.keys(watchedLeads).length;
 
-  // Integración nativa en la barra superior del chat activo
-  const headerActionBar = document.querySelector('[data-pendo="messages-close-conv"]')?.closest('.dls\\:flex')
-                       || document.querySelector('[data-pw="btn-mark-done"]')?.closest('.dls\\:flex')
-                       || document.querySelector('[data-pw="btn-more-actions"]')?.closest('.dls\\:flex')
-                       || document.querySelector('[data-pendo="messages-action-menu"]')?.closest('.dls\\:flex')
-                       || document.querySelector('header .dls\\:flex.dls\\:items-center.dls\\:justify-end')
-                       || document.querySelector('header .dls\\:flex:has([data-pendo*="action"])');
+  // Integración nativa en la barra superior del chat activo (siempre en div.dls:flex externo, antes de Cerrar / •••)
+  const headerActionBar = document.querySelector('div.dls\\:flex.dls\\:items-center.dls\\:justify-end:has([data-pw="btn-more-actions"], [data-pendo="messages-close-conv"], [data-pendo="messages-assignment"])')
+                       || document.querySelector('[data-pendo="messages-assignment"]')?.closest('div.dls\\:flex')
+                       || document.querySelector('[data-pendo="messages-close-conv"]')?.closest('div.dls\\:flex')
+                       || document.querySelector('[data-pw="btn-mark-done"]')?.closest('div.dls\\:flex')
+                       || document.querySelector('[data-pw="btn-more-actions"]')?.closest('div.dls\\:flex')
+                       || document.querySelector('[data-pendo="messages-action-menu"]')?.closest('div.dls\\:flex')
+                       || document.querySelector('header .dls\\:flex.dls\\:items-center.dls\\:justify-end');
 
   if (conversationId && headerActionBar) {
     widget.classList.add('docked-in-header');
-    const moreBtn = headerActionBar.querySelector('[data-pendo="messages-action-menu"]')?.closest('button') 
-                 || headerActionBar.querySelector('[data-pw="btn-more-actions"]')?.closest('button')
-                 || headerActionBar.lastElementChild;
+    let anchorBtn = headerActionBar.querySelector('[data-pendo="messages-close-conv"], [data-pw="btn-mark-done"], .contact-status--btn')
+                 || headerActionBar.querySelector('[data-pendo="messages-action-menu"], [data-pw="btn-more-actions"]');
+    while (anchorBtn && anchorBtn.parentNode !== headerActionBar) {
+      anchorBtn = anchorBtn.parentNode;
+    }
+    if (!anchorBtn || anchorBtn.parentNode !== headerActionBar) {
+      anchorBtn = headerActionBar.lastElementChild;
+    }
 
-    if (widget.parentNode !== headerActionBar || (moreBtn && widget.nextSibling !== moreBtn)) {
-      if (moreBtn && moreBtn.parentNode === headerActionBar) {
-        headerActionBar.insertBefore(widget, moreBtn);
+    if (widget.parentNode !== headerActionBar || (anchorBtn && widget.nextSibling !== anchorBtn)) {
+      if (anchorBtn && anchorBtn.parentNode === headerActionBar) {
+        headerActionBar.insertBefore(widget, anchorBtn);
       } else {
         headerActionBar.appendChild(widget);
       }

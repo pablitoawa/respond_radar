@@ -1982,11 +1982,19 @@ function stopFlashMutationObserver() {
 // -------------------------------------------------------------------------
 
 const RADAR_FIREBASE_DB_URL = 'https://respond-radar-default-rtdb.firebaseio.com';
-const RADAR_HEARTBEAT_INTERVAL_MS = 10000;
-const RADAR_HUB_POLL_INTERVAL_MS = 2800;
+const RADAR_HEARTBEAT_INTERVAL_MS = 22000;
+const RADAR_HUB_POLL_INTERVAL_MS = 5500;
+const RADAR_HUB_POLL_ACTIVE_MS = 5500;
+const RADAR_HUB_POLL_IDLE_MS = 16000;
+const RADAR_HUB_POLL_HIDDEN_MS = 60000;
 const RADAR_LOCK_TTL_MS = 75000; // Basado en reloj del servidor Firebase + keepalive en Background SW
 const RADAR_ESCALATE_TO_ADMIN_MS = 15000; // Si el usuario activo no responde en 15s, se escala al Admin
 const RADAR_DAILY_TZ_OFFSET_MS = 5 * 3600 * 1000; // UTC-5 (America/Bogota) consistente entre PCs
+
+const _firebasePageEtagCache = new Map();
+let _lastHubFocusRefreshMs = 0;
+let _lastHubPollExecMs = 0;
+let _lastPrunedSessionsAtMs = 0;
 
 let currentCloudSessionId = null;
 let radarHeartbeatTimer = null;
@@ -2169,18 +2177,24 @@ async function firebaseReqEx(path, method = 'GET', bodyObj = null, options = {})
   const useEtag = !!options?.useEtag;
   const ifMatch = options?.ifMatch || null;
   const timeoutMs = Number(options?.timeoutMs) || 8000;
+  const cacheTtlMs = Number(options?.cacheTtlMs) || 0;
+  const bypassCache = !!options?.bypassCache;
 
   if (!cleanPath) {
     return { ok: false, status: 400, data: null, etag: null, serverNowMs: Date.now(), error: 'Invalid Firebase path' };
   }
 
-  // Preferir proxy del Service Worker (background.js): inmune a bloqueadores/CORS en la pestaña
+  if (upperMethod !== 'GET') {
+    _firebasePageEtagCache.delete(cleanPath);
+  }
+
+  // Preferir proxy del Service Worker (background.js): inmune a bloqueadores/CORS y comparte caché/ETag entre pestañas
   if (!options?.directOnly && typeof isExtensionValid === 'function' && isExtensionValid() && chrome?.runtime?.sendMessage) {
     try {
       const proxyRes = await new Promise((resolve) => {
         chrome.runtime.sendMessage({
           type: 'RADAR_FIREBASE_PROXY',
-          payload: { path: cleanPath, method: upperMethod, bodyObj, useEtag, ifMatch, timeoutMs }
+          payload: { path: cleanPath, method: upperMethod, bodyObj, useEtag, ifMatch, timeoutMs, cacheTtlMs, bypassCache }
         }, (resp) => {
           if (chrome.runtime.lastError || !resp) {
             resolve(null);
@@ -2195,30 +2209,72 @@ async function firebaseReqEx(path, method = 'GET', bodyObj = null, options = {})
     } catch (e) {}
   }
 
-  // Fallback directo por fetch en página
+  // Fallback directo por fetch en página (con soporte de ETag If-None-Match 304)
+  const canUsePageCache = upperMethod === 'GET' && !bypassCache && !ifMatch;
+  const cachedPage = canUsePageCache ? _firebasePageEtagCache.get(cleanPath) : null;
+  if (canUsePageCache && cacheTtlMs > 0 && cachedPage && (Date.now() - cachedPage.fetchedAtMs < cacheTtlMs)) {
+    return {
+      ok: true,
+      status: 200,
+      fromCache: true,
+      data: cachedPage.data,
+      etag: cachedPage.etag || null,
+      serverNowMs: Date.now() + (cachedPage.serverOffsetMs || 0),
+      error: null
+    };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const url = `${RADAR_FIREBASE_DB_URL}/${cleanPath}.json`;
     const headers = { 'Content-Type': 'application/json' };
-    if (useEtag) headers['X-Firebase-ETag'] = 'true';
+    if (useEtag || upperMethod === 'GET') headers['X-Firebase-ETag'] = 'true';
     if (ifMatch !== null && ifMatch !== undefined && ifMatch !== '') {
       headers['If-Match'] = String(ifMatch);
+    } else if (canUsePageCache && cachedPage?.etag) {
+      headers['If-None-Match'] = String(cachedPage.etag);
     }
     const opts = { method: upperMethod, headers, cache: 'no-store', signal: controller.signal };
     if (bodyObj !== null && bodyObj !== undefined && upperMethod !== 'GET' && upperMethod !== 'DELETE') {
       opts.body = JSON.stringify(bodyObj);
     }
     const res = await fetch(url, opts);
-    const etag = res.headers.get('etag') || null;
-    const dateHdr = res.headers.get('date');
+    const etag = res.headers?.get?.('etag') || null;
+    const dateHdr = res.headers?.get?.('date');
     const parsedServer = dateHdr ? Date.parse(dateHdr) : NaN;
     const serverNowMs = Number.isFinite(parsedServer) ? parsedServer : Date.now();
+
+    if (res.status === 304 && cachedPage) {
+      cachedPage.fetchedAtMs = Date.now();
+      cachedPage.serverOffsetMs = serverNowMs - Date.now();
+      if (etag) cachedPage.etag = etag;
+      return {
+        ok: true,
+        status: 200,
+        notModified: true,
+        data: cachedPage.data,
+        etag: cachedPage.etag || null,
+        serverNowMs,
+        error: null
+      };
+    }
+
     let data = null;
     try {
       const text = await res.text();
       if (text) data = JSON.parse(text);
     } catch (e) {}
+
+    if (upperMethod === 'GET' && res.ok) {
+      _firebasePageEtagCache.set(cleanPath, {
+        data,
+        etag,
+        fetchedAtMs: Date.now(),
+        serverOffsetMs: serverNowMs - Date.now()
+      });
+    }
+
     return {
       ok: res.ok,
       status: res.status,
@@ -2282,18 +2338,27 @@ function isSameMyActiveLock(lock) {
   return true;
 }
 
-async function fetchCoordinationState() {
+async function fetchCoordinationState(options = {}) {
   const opName = getRadarOperatorName();
   const myKey = opName ? normalizeRadarUserKey(opName) : '';
+  const bypassCache = !!options?.bypassCache;
+  const isSelfActive = !!(typeof flashApartadorState !== 'undefined' && flashApartadorState.active);
+  const lastLock = typeof radarGlobalTurnState !== 'undefined' ? radarGlobalTurnState?.activeLock : null;
+  const isFast = isSelfActive || !!(lastLock && lastLock.active);
+  const isHiddenIdle = !isSelfActive && typeof document !== 'undefined' && document.hidden;
+
+  const fastTtl = bypassCache ? 0 : (isHiddenIdle ? 45000 : (isFast ? 3500 : 12000));
+  const mediumTtl = bypassCache ? 0 : (isHiddenIdle ? 45000 : (isFast ? 3500 : 15000));
+  const slowTtl = bypassCache ? 0 : (isSelfActive ? 20000 : 180000);
 
   const [lockRes, reqRes, cmdRes, cfgRes, bcastRes, ruleRes] = await Promise.all([
-    firebaseReqEx('radar_hub/activeLock', 'GET', null, { useEtag: true, timeoutMs: 6500 }),
-    firebaseReqEx('radar_hub/turnRequest', 'GET', null, { timeoutMs: 6500 }),
-    firebaseReqEx('radar_hub/adminCommand', 'GET', null, { timeoutMs: 6500 }),
-    firebaseReqEx('radar_hub/config', 'GET', null, { timeoutMs: 5500 }),
-    firebaseReqEx('radar_hub/broadcast', 'GET', null, { timeoutMs: 5500 }),
+    firebaseReqEx('radar_hub/activeLock', 'GET', null, { useEtag: true, timeoutMs: 6500, cacheTtlMs: fastTtl, bypassCache }),
+    firebaseReqEx('radar_hub/turnRequest', 'GET', null, { timeoutMs: 6500, cacheTtlMs: mediumTtl, bypassCache }),
+    firebaseReqEx('radar_hub/adminCommand', 'GET', null, { timeoutMs: 6500, cacheTtlMs: mediumTtl, bypassCache }),
+    firebaseReqEx('radar_hub/config', 'GET', null, { timeoutMs: 5500, cacheTtlMs: slowTtl, bypassCache }),
+    firebaseReqEx('radar_hub/broadcast', 'GET', null, { timeoutMs: 5500, cacheTtlMs: slowTtl, bypassCache }),
     myKey
-      ? firebaseReqEx(`radar_hub/rules/${myKey}`, 'GET', null, { timeoutMs: 5500 })
+      ? firebaseReqEx(`radar_hub/rules/${myKey}`, 'GET', null, { timeoutMs: 5500, cacheTtlMs: slowTtl, bypassCache })
       : Promise.resolve({ ok: true, data: null, serverNowMs: 0 })
   ]);
 
@@ -2659,11 +2724,11 @@ async function claimFirebaseTurnAndStartSession(opName, { bypassLockCheck = fals
   const now = Date.now();
   const sessionId = `sess_${now}_${Math.random().toString(36).slice(2, 6)}`;
 
-  // 1. Leer activeLock (con ETag), reglas del usuario y configuración global en paralelo
+  // 1. Leer activeLock (con ETag), reglas del usuario y configuración global en paralelo sin caché
   const [lockGet, cfgRes, ruleRes] = await Promise.all([
-    firebaseReqEx('radar_hub/activeLock', 'GET', null, { useEtag: true, timeoutMs: 7000 }),
-    firebaseReqEx('radar_hub/config', 'GET', null, { timeoutMs: 6000 }),
-    firebaseReqEx(`radar_hub/rules/${userKey}`, 'GET', null, { timeoutMs: 6000 })
+    firebaseReqEx('radar_hub/activeLock', 'GET', null, { useEtag: true, bypassCache: true, timeoutMs: 7000 }),
+    firebaseReqEx('radar_hub/config', 'GET', null, { bypassCache: true, timeoutMs: 6000 }),
+    firebaseReqEx(`radar_hub/rules/${userKey}`, 'GET', null, { bypassCache: true, timeoutMs: 6000 })
   ]);
 
   if (!lockGet.ok) {
@@ -2832,6 +2897,8 @@ function startFirebaseHeartbeatLoop() {
       radarHeartbeatTimer = null;
       return;
     }
+    // Evitar doble heartbeat si background.js ya mantiene la sesión vía Keepalive Port
+    if (turnKeepalivePort) return;
     const opName = getRadarOperatorName() || 'Operador';
     const userKey = normalizeRadarUserKey(opName);
     const myClientId = getRadarClientId();
@@ -3294,7 +3361,7 @@ function showAdminBroadcastPopupModal(broadcast) {
     const myName = getRadarOperatorName();
     if (myName) {
       const myKey = normalizeRadarUserKey(myName);
-      await firebaseReq(`radar_hub/broadcast/acks/${myKey}`, 'PATCH', {
+      await firebaseReq(`radar_hub/broadcastAcks/${myKey}`, 'PATCH', {
         userKey: myKey,
         userName: myName,
         ackAt: { '.sv': 'timestamp' }
@@ -3960,7 +4027,7 @@ async function showRadarAdminControlModal() {
   const renderContent = async () => {
     const contentEl = modal.querySelector('#radar-admin-modal-content');
     if (!contentEl) return;
-    const hubRes = await firebaseReqEx('radar_hub', 'GET', null, { timeoutMs: 8500 });
+    const hubRes = await firebaseReqEx('radar_hub', 'GET', null, { bypassCache: true, timeoutMs: 8500 });
     const hub = (hubRes.ok && hubRes.data) ? hubRes.data : {};
     const activeLock = hub.activeLock || {};
     const turnReq = hub.turnRequest || null;
@@ -3968,8 +4035,14 @@ async function showRadarAdminControlModal() {
     const rulesMap = hub.rules || {};
     const configObj = hub.config || {};
     const broadcastObj = hub.broadcast || null;
+    const broadcastAcksObj = hub.broadcastAcks || broadcastObj?.acks || {};
     const now = hubRes.serverNowMs || Date.now();
     updateServerClockOffset(now);
+    // Podar en segundo plano sesiones cerradas con más de 7 días para mantener ligera la RTDB
+    if (now - _lastPrunedSessionsAtMs > 120000) {
+      _lastPrunedSessionsAtMs = now;
+      pruneOldFirebaseSessions(usersMap, now);
+    }
     const { dayKey } = getRadarServerDayInfo(now);
     const isLockAlive = isLockAliveServerSide(activeLock, now);
     const myClientId = getRadarClientId();
@@ -4066,7 +4139,7 @@ async function showRadarAdminControlModal() {
       </div>
     `;
 
-    const ackNames = broadcastObj?.acks ? Object.values(broadcastObj.acks).map(a => a.userName || a.userKey).filter(Boolean) : [];
+    const ackNames = Object.values(broadcastAcksObj).map(a => a?.userName || a?.userKey).filter(Boolean);
     const targetOptionsHtml = `<option value="all">Todo el equipo</option>` +
       usersList.map(u => `<option value="${escapeHtml(u.userKey)}">${escapeHtml(u.userName)}</option>`).join('');
     const bcastPanelHtml = `
@@ -4260,21 +4333,24 @@ async function showRadarAdminControlModal() {
         return;
       }
       const bId = `bcast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      await firebaseReq('radar_hub/broadcastAcks', 'PUT', null);
       await firebaseReq('radar_hub/broadcast', 'PUT', {
         id: bId,
         senderName: myName,
         targetUserKey,
         level,
         message: msgTxt,
-        createdAt: { '.sv': 'timestamp' },
-        acks: {}
+        createdAt: { '.sv': 'timestamp' }
       });
       showTransientRadarToast(`Pop-up enviado a ${targetUserKey === 'all' ? 'todo el equipo' : targetUserKey}`, 3000);
       await renderContent();
     });
 
     contentEl.querySelector('#radar-admin-bcast-clear')?.addEventListener('click', async () => {
-      await firebaseReq('radar_hub/broadcast', 'PUT', null);
+      await Promise.all([
+        firebaseReq('radar_hub/broadcast', 'PUT', null),
+        firebaseReq('radar_hub/broadcastAcks', 'PUT', null)
+      ]);
       showTransientRadarToast('Aviso eliminado', 2200);
       await renderContent();
     });
@@ -4663,13 +4739,64 @@ async function pollFirebaseTurnHub() {
   } catch (e) { }
 }
 
+function pruneOldFirebaseSessions(usersMap, nowMs = Date.now()) {
+  try {
+    if (!usersMap || typeof usersMap !== 'object') return;
+    const maxAgeMs = 7 * 24 * 60 * 60 * 1000;
+    for (const [uKey, uData] of Object.entries(usersMap)) {
+      const sessMap = uData?.sessions;
+      if (!sessMap || typeof sessMap !== 'object') continue;
+      const entries = Object.entries(sessMap).sort((a, b) => {
+        const ta = Number(a[1]?.lastUpdatedAt || a[1]?.endedAt || a[1]?.startedAt || 0);
+        const tb = Number(b[1]?.lastUpdatedAt || b[1]?.endedAt || b[1]?.startedAt || 0);
+        return tb - ta;
+      });
+      // Conservar al menos las últimas 8 sesiones por asesor; borrar terminadas > 7 días
+      for (let i = 8; i < entries.length; i++) {
+        const [sId, sObj] = entries[i];
+        const ts = Number(sObj?.endedAt || sObj?.lastUpdatedAt || sObj?.startedAt || 0);
+        if (sObj && sObj.status !== 'active' && ts > 0 && (nowMs - ts) > maxAgeMs) {
+          firebaseReq(`radar_hub/users/${uKey}/sessions/${sId}`, 'DELETE').catch(() => {});
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+function getAdaptiveHubPollDelayMs() {
+  const isSelfActive = !!(typeof flashApartadorState !== 'undefined' && flashApartadorState.active);
+  const lock = typeof radarGlobalTurnState !== 'undefined' ? radarGlobalTurnState?.activeLock : null;
+  const isHidden = typeof document !== 'undefined' && document.hidden;
+  if (isSelfActive) return RADAR_HUB_POLL_ACTIVE_MS;
+  if (isHidden) return RADAR_HUB_POLL_HIDDEN_MS;
+  if (lock && lock.active) return RADAR_HUB_POLL_ACTIVE_MS;
+  return RADAR_HUB_POLL_IDLE_MS;
+}
+
+async function pollFirebaseTurnHubIfDue() {
+  const minDelay = getAdaptiveHubPollDelayMs();
+  if (Date.now() - _lastHubPollExecMs < minDelay - 250) return;
+  _lastHubPollExecMs = Date.now();
+  await pollFirebaseTurnHub();
+}
+
 if (!radarHubPollTimer) {
-  radarHubPollTimer = setInterval(pollFirebaseTurnHub, RADAR_HUB_POLL_INTERVAL_MS);
+  radarHubPollTimer = setInterval(pollFirebaseTurnHubIfDue, RADAR_HUB_POLL_ACTIVE_MS);
   setTimeout(() => {
     const savedOp = getRadarOperatorName();
     if (savedOp) registerOperatorProfileInFirebase(savedOp);
+    _lastHubPollExecMs = Date.now();
     pollFirebaseTurnHub();
   }, 1200);
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && Date.now() - _lastHubFocusRefreshMs > 4000) {
+        _lastHubFocusRefreshMs = Date.now();
+        _lastHubPollExecMs = Date.now();
+        pollFirebaseTurnHub();
+      }
+    });
+  }
 }
 
 // -------------------------------------------------------------------------

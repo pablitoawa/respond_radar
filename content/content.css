@@ -3849,12 +3849,20 @@ button:has([data-pendo="inbox-conversation-actions-collaborator"]),
 [data-pw="btn-search-messages"],
 button:has([data-pendo="messages-search-messages"]),
 [data-pw="btn-call-popup"],
-button:has([data-pw="btn-call-popup"]),
-[data-pendo="messages-close-conv"],
-[data-pw="btn-mark-done"],
-button:has([data-pendo="messages-close-conv"]),
-button:has([data-pw="btn-mark-done"]) {
+button:has([data-pw="btn-call-popup"]) {
   display: none !important;
+}
+
+/* Garantizar que el botón nativo Cerrar (Close / Mark Done) siempre permanezca visible */
+body [data-pendo="messages-close-conv"],
+body [data-pw="btn-mark-done"],
+body .contact-status--btn,
+body button:has([data-pendo="messages-close-conv"]),
+body button:has([data-pw="btn-mark-done"]) {
+  display: inline-flex !important;
+  visibility: visible !important;
+  opacity: 1 !important;
+  flex-shrink: 0 !important;
 }
 
 /* Cuando el widget está incrustado nativamente en el header del chat */
@@ -3866,6 +3874,7 @@ button:has([data-pw="btn-mark-done"]) {
   margin: 0 4px !important;
   display: inline-flex !important;
   align-items: center !important;
+  flex-shrink: 0 !important;
   box-shadow: none !important;
   background: transparent !important;
 }

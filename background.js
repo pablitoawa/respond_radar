@@ -177,70 +177,146 @@ updateBadge();
 // Turn Coordination Hub Proxy, Permission Verification & Lease Keepalive
 // =========================================================================
 const RADAR_FIREBASE_DB_URL = 'https://respond-radar-default-rtdb.firebaseio.com';
-const RADAR_FIRE_HEARTBEAT_MS = 12000;
+const RADAR_FIRE_HEARTBEAT_MS = 22000;
 const activeTurnLeases = new Map();
 const recentTurnNotifEvents = new Set();
+const firebaseGetCache = new Map(); // path -> { data, etag, fetchedAtMs, serverOffsetMs }
+const firebaseInFlightGets = new Map(); // path -> Promise
 let turnLeaseInterval = null;
+let turnLeaseTickCounter = 0;
 
-async function proxyFirebaseRequest({ path, method = 'GET', bodyObj = null, useEtag = false, ifMatch = null, timeoutMs = 8000 } = {}) {
+function invalidateFirebaseCache(cleanPath) {
+  firebaseGetCache.delete(cleanPath);
+  for (const key of Array.from(firebaseGetCache.keys())) {
+    if (key === 'radar_hub' || key.startsWith(`${cleanPath}/`) || cleanPath.startsWith(`${key}/`)) {
+      firebaseGetCache.delete(key);
+    }
+  }
+}
+
+async function proxyFirebaseRequest({ path, method = 'GET', bodyObj = null, useEtag = false, ifMatch = null, timeoutMs = 8000, cacheTtlMs = 0, bypassCache = false } = {}) {
   const cleanPath = String(path || '').replace(/^\/+/, '').replace(/\.\./g, '');
   if (!cleanPath) {
     return { ok: false, status: 400, data: null, etag: null, serverNowMs: Date.now(), error: 'Invalid Firebase path' };
   }
-  const url = `${RADAR_FIREBASE_DB_URL}/${cleanPath}.json`;
-  const controller = new AbortController();
-  const timerId = setTimeout(() => controller.abort(), Number(timeoutMs) || 8000);
 
-  try {
-    const upperMethod = String(method || 'GET').toUpperCase();
-    const headers = { 'Content-Type': 'application/json' };
-    if (useEtag) headers['X-Firebase-ETag'] = 'true';
-    if (ifMatch !== null && ifMatch !== undefined && ifMatch !== '') {
-      headers['If-Match'] = String(ifMatch);
-    }
-    const opts = {
-      method: upperMethod,
-      headers,
-      cache: 'no-store',
-      signal: controller.signal
-    };
-    if (bodyObj !== null && bodyObj !== undefined && upperMethod !== 'GET' && upperMethod !== 'DELETE') {
-      opts.body = JSON.stringify(bodyObj);
-    }
-
-    const res = await fetch(url, opts);
-    const etag = res.headers.get('etag') || null;
-    const dateHdr = res.headers.get('date');
-    const parsedServer = dateHdr ? Date.parse(dateHdr) : NaN;
-    const serverNowMs = Number.isFinite(parsedServer) ? parsedServer : Date.now();
-
-    let data = null;
-    try {
-      const text = await res.text();
-      if (text) data = JSON.parse(text);
-    } catch (e) {}
-
-    return {
-      ok: res.ok,
-      status: res.status,
-      data,
-      etag,
-      serverNowMs,
-      error: res.ok ? null : (data?.error || `HTTP ${res.status}`)
-    };
-  } catch (err) {
-    const isTimeout = err && err.name === 'AbortError';
-    return {
-      ok: false,
-      status: 0,
-      data: null,
-      etag: null,
-      serverNowMs: Date.now(),
-      error: isTimeout ? 'Tiempo de espera agotado conectando con Firebase' : (err?.message || 'Error de red')
-    };
-  } finally {
-    clearTimeout(timerId);
+  const upperMethod = String(method || 'GET').toUpperCase();
+  if (upperMethod !== 'GET') {
+    invalidateFirebaseCache(cleanPath);
   }
+
+  const canUseCache = upperMethod === 'GET' && !bypassCache && !ifMatch;
+  const cachedEntry = canUseCache ? firebaseGetCache.get(cleanPath) : null;
+  const ttlMs = Number(cacheTtlMs) || 0;
+  if (canUseCache && ttlMs > 0 && cachedEntry && (Date.now() - cachedEntry.fetchedAtMs) < ttlMs) {
+    return {
+      ok: true,
+      status: 200,
+      fromCache: true,
+      data: cachedEntry.data,
+      etag: cachedEntry.etag || null,
+      serverNowMs: Date.now() + (Number(cachedEntry.serverOffsetMs) || 0),
+      error: null
+    };
+  }
+
+  if (canUseCache && firebaseInFlightGets.has(cleanPath)) {
+    return firebaseInFlightGets.get(cleanPath);
+  }
+
+  const runFetch = async () => {
+    const url = `${RADAR_FIREBASE_DB_URL}/${cleanPath}.json`;
+    const controller = new AbortController();
+    const timerId = setTimeout(() => controller.abort(), Number(timeoutMs) || 8000);
+
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      const shouldRequestEtag = useEtag || upperMethod === 'GET';
+      if (shouldRequestEtag) headers['X-Firebase-ETag'] = 'true';
+      if (ifMatch !== null && ifMatch !== undefined && ifMatch !== '') {
+        headers['If-Match'] = String(ifMatch);
+      } else if (canUseCache && cachedEntry?.etag) {
+        headers['If-None-Match'] = String(cachedEntry.etag);
+      }
+
+      const opts = {
+        method: upperMethod,
+        headers,
+        cache: 'no-store',
+        signal: controller.signal
+      };
+      if (bodyObj !== null && bodyObj !== undefined && upperMethod !== 'GET' && upperMethod !== 'DELETE') {
+        opts.body = JSON.stringify(bodyObj);
+      }
+
+      const res = await fetch(url, opts);
+      const etag = res.headers?.get?.('etag') || null;
+      const dateHdr = res.headers?.get?.('date');
+      const parsedServer = dateHdr ? Date.parse(dateHdr) : NaN;
+      const serverNowMs = Number.isFinite(parsedServer) ? parsedServer : Date.now();
+
+      if (res.status === 304 && cachedEntry) {
+        cachedEntry.fetchedAtMs = Date.now();
+        cachedEntry.serverOffsetMs = serverNowMs - Date.now();
+        if (etag) cachedEntry.etag = etag;
+        return {
+          ok: true,
+          status: 200,
+          notModified: true,
+          data: cachedEntry.data,
+          etag: cachedEntry.etag || null,
+          serverNowMs,
+          error: null
+        };
+      }
+
+      let data = null;
+      try {
+        const text = await res.text();
+        if (text) data = JSON.parse(text);
+      } catch (e) {}
+
+      if (upperMethod === 'GET' && res.ok) {
+        firebaseGetCache.set(cleanPath, {
+          data,
+          etag,
+          fetchedAtMs: Date.now(),
+          serverOffsetMs: serverNowMs - Date.now()
+        });
+      }
+
+      return {
+        ok: res.ok,
+        status: res.status,
+        data,
+        etag,
+        serverNowMs,
+        error: res.ok ? null : (data?.error || `HTTP ${res.status}`)
+      };
+    } catch (err) {
+      const isTimeout = err && err.name === 'AbortError';
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        etag: null,
+        serverNowMs: Date.now(),
+        error: isTimeout ? 'Tiempo de espera agotado conectando con Firebase' : (err?.message || 'Error de red')
+      };
+    } finally {
+      clearTimeout(timerId);
+    }
+  };
+
+  if (!canUseCache) {
+    return runFetch();
+  }
+
+  const p = runFetch().finally(() => {
+    firebaseInFlightGets.delete(cleanPath);
+  });
+  firebaseInFlightGets.set(cleanPath, p);
+  return p;
 }
 
 async function checkBrowserPermissionsDiagnostic({ skipNetworkPing = false } = {}) {
@@ -276,7 +352,7 @@ async function checkBrowserPermissionsDiagnostic({ skipNetworkPing = false } = {
 
   if (!skipNetworkPing) {
     const t0 = Date.now();
-    const ping = await proxyFirebaseRequest({ path: 'radar_hub/activeLock', method: 'GET', useEtag: true, timeoutMs: 6000 });
+    const ping = await proxyFirebaseRequest({ path: 'radar_hub/activeLock', method: 'GET', useEtag: true, bypassCache: true, timeoutMs: 6000 });
     firebaseLatencyMs = Date.now() - t0;
     firebaseReachable = !!ping.ok;
     firebaseStatus = ping.status || 0;
@@ -473,6 +549,7 @@ function ensureTurnLeaseLoop() {
       turnLeaseInterval = null;
       return;
     }
+    turnLeaseTickCounter++;
 
     for (const [chromeTabId, entry] of Array.from(activeTurnLeases.entries())) {
       const lease = entry?.lease;
@@ -489,7 +566,7 @@ function ensureTurnLeaseLoop() {
           continue;
         }
 
-        const getRes = await proxyFirebaseRequest({ path: 'radar_hub/activeLock', method: 'GET', useEtag: true, timeoutMs: 5500 });
+        const getRes = await proxyFirebaseRequest({ path: 'radar_hub/activeLock', method: 'GET', useEtag: true, bypassCache: true, timeoutMs: 5500 });
         if (!getRes.ok) continue;
         const lock = getRes.data;
         const srvNow = getRes.serverNowMs || Date.now();
@@ -529,7 +606,7 @@ function ensureTurnLeaseLoop() {
           bodyObj: updatedLock
         });
         if (putRes.status === 412) {
-          const checkAgain = await proxyFirebaseRequest({ path: 'radar_hub/activeLock', method: 'GET', timeoutMs: 5000 });
+          const checkAgain = await proxyFirebaseRequest({ path: 'radar_hub/activeLock', method: 'GET', bypassCache: true, timeoutMs: 5000 });
           const cur = checkAgain.ok ? checkAgain.data : null;
           if (!cur || !cur.active || cur.sessionId !== lease.sessionId) {
             activeTurnLeases.delete(chromeTabId);
@@ -540,7 +617,9 @@ function ensureTurnLeaseLoop() {
           continue;
         }
 
-        if (lease.userKey) {
+        const leadsChanged = (Number(lease.leadsCount) || 0) !== (Number(entry._lastFlushedLeads) || 0);
+        if (lease.userKey && (turnLeaseTickCounter % 2 === 0 || leadsChanged)) {
+          entry._lastFlushedLeads = Number(lease.leadsCount) || 0;
           await flushDailyUsageSnapshot(lease.userKey, lock, srvNow);
           if (lease.sessionId) {
             await proxyFirebaseRequest({
