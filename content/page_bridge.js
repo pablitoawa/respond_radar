@@ -36,6 +36,49 @@
     }
   } catch (e) { }
 
+  try {
+    const savedTagEp = localStorage.getItem('__radar_tag_endpoint_v1');
+    if (savedTagEp) {
+      const parsedTagEp = JSON.parse(savedTagEp);
+      if (parsedTagEp?.url) {
+        apiSession.endpoints = apiSession.endpoints || {};
+        apiSession.samplePayloads = apiSession.samplePayloads || {};
+        apiSession.endpoints.addTag = {
+          url: parsedTagEp.url,
+          method: parsedTagEp.method || 'POST',
+          verified: Boolean(parsedTagEp.verified)
+        };
+        if (parsedTagEp.samplePayload !== undefined) {
+          apiSession.samplePayloads.addTag = parsedTagEp.samplePayload;
+        }
+      }
+    }
+  } catch (e) { }
+
+  function persistLearnedTagEndpoint(epObj, samplePayload) {
+    if (!epObj || !epObj.url) return;
+    apiSession.endpoints = apiSession.endpoints || {};
+    apiSession.samplePayloads = apiSession.samplePayloads || {};
+    apiSession.endpoints.addTag = {
+      url: epObj.url,
+      method: epObj.method || 'POST',
+      verified: Boolean(epObj.verified)
+    };
+    if (samplePayload !== undefined) {
+      apiSession.samplePayloads.addTag = samplePayload;
+    }
+    try {
+      localStorage.setItem('__radar_tag_endpoint_v1', JSON.stringify({
+        url: epObj.url,
+        method: epObj.method || 'POST',
+        verified: Boolean(epObj.verified),
+        samplePayload: samplePayload !== undefined ? samplePayload : apiSession.samplePayloads.addTag,
+        savedAt: Date.now()
+      }));
+    } catch (e) {}
+    persistSession();
+  }
+
   function persistSession() {
     apiSession.lastCapturedAt = Date.now();
     try {
@@ -318,6 +361,33 @@
       console.log('💬 [RespondRadar API] Endpoint de Envío de Mensaje capturado:', url);
       persistSession();
     }
+
+    // 6. Detectar ruta de Etiquetas de Contacto (para etiqueta automática PAUSA en backend)
+    const upperTagMethod = String(method || 'GET').toUpperCase();
+    const isTagPath = /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(lowerUrl);
+    const isTagBody = typeof body === 'string' && /"tags?"|"tagnames?"|"tagids?"|"tag_ids?"|"pausa"/i.test(body);
+    const isRespondTagUrl = isTagPath || (/\/contacts?/i.test(lowerUrl) && isTagBody);
+    if (
+      (upperTagMethod === 'POST' || upperTagMethod === 'PUT' || upperTagMethod === 'PATCH') &&
+      isRespondTagUrl &&
+      !lowerUrl.includes('bot-status') &&
+      !lowerUrl.includes('lifecycle') &&
+      !lowerUrl.includes('/remove') &&
+      !lowerUrl.includes('/delete') &&
+      !lowerUrl.includes('/untag') &&
+      !lowerUrl.includes('127.0.0.1:4848') &&
+      !lowerUrl.includes('localhost:4848') &&
+      !lowerUrl.includes('firebaseio.com')
+    ) {
+      let parsedSample;
+      if (body && typeof body === 'string') {
+        try {
+          parsedSample = JSON.parse(body);
+        } catch (e) {}
+      }
+      persistLearnedTagEndpoint({ url, method: upperTagMethod, verified: true }, parsedSample);
+      console.log('🏷️ [RespondRadar API] Endpoint exacto de Etiquetas capturado de Respond.io:', upperTagMethod, url, parsedSample || '');
+    }
   }
 
   // Filtro de Telemetría y Analytics de Terceros de Respond.io (Se silencian en 0ms mientras el Modo Turbo está activo)
@@ -338,18 +408,27 @@
 
     try {
       // Mientras el Modo Turbo está activo y ya tenemos token, solo inspeccionar si es una ruta relevante de Respond.io
-      if (!isFlashApartadorActive || !apiSession.token || url.includes('/assign') || url.includes('/message') || url.includes('/takeover')) {
+      const rawBody = init?.body || (typeof resource === 'object' ? resource?.body : null);
+      const rawBodyStr = typeof rawBody === 'string' ? rawBody : null;
+      const lowerFetchUrl = String(url || '').toLowerCase();
+      if (!isFlashApartadorActive || !apiSession.token || lowerFetchUrl.includes('/assign') || lowerFetchUrl.includes('/message') || lowerFetchUrl.includes('/takeover') || /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(lowerFetchUrl) || (rawBodyStr && /"tags?"|"tagnames?"|"tagids?"|"tag_ids?"|"pausa"/i.test(rawBodyStr))) {
         const method = (init?.method || (typeof resource === 'object' ? resource?.method : 'GET')) || 'GET';
         const headers = extractHeaders(init?.headers || (typeof resource === 'object' ? resource?.headers : null));
-        const body = init?.body || (typeof resource === 'object' ? resource?.body : null);
-        analyzeNetworkRequest(url, method, headers, typeof body === 'string' ? body : null);
+        analyzeNetworkRequest(url, method, headers, rawBodyStr);
       }
     } catch (e) { }
 
     const response = await originalFetch.apply(this, arguments);
 
-    // Analizar respuestas JSON relevantes en busca de datos de usuario (sin bloquear el flujo)
+    // Analizar respuestas JSON relevantes en busca de datos de usuario y catálogo de etiquetas (sin bloquear el flujo)
     try {
+      const lowerResUrl = String(url || '').toLowerCase();
+      const reqMethod = (init?.method || (typeof resource === 'object' ? resource?.method : 'GET')) || 'GET';
+      if (response && response.ok && /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(lowerResUrl) && String(reqMethod).toUpperCase() === 'GET') {
+        response.clone().json().then(data => {
+          recordWorkspaceTagsFromPayload(data);
+        }).catch(() => {});
+      }
       if (!isFlashApartadorActive && (url.includes('/user') || url.includes('/me') || url.includes('/profile') || url.includes('/member'))) {
         response.clone().json().then(data => {
           findAdvisorUserId(data);
@@ -386,8 +465,10 @@
       return;
     }
     try {
-      if (!isFlashApartadorActive || !apiSession.token) {
-        analyzeNetworkRequest(this.__radarUrl, this.__radarMethod, this.__radarHeaders, typeof body === 'string' ? body : null);
+      const xhrLower = String(this.__radarUrl || '').toLowerCase();
+      const xhrBodyStr = typeof body === 'string' ? body : null;
+      if (!isFlashApartadorActive || !apiSession.token || /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(xhrLower) || (xhrBodyStr && /"tags?"|"tagnames?"|"tagids?"|"tag_ids?"|"pausa"/i.test(xhrBodyStr))) {
+        analyzeNetworkRequest(this.__radarUrl, this.__radarMethod, this.__radarHeaders, xhrBodyStr);
       }
     } catch (e) { }
     return originalXHRSend.apply(this, arguments);
@@ -487,6 +568,276 @@
     isFlashApartadorActive = !!(e.detail?.active);
     if (e.detail?.mode) activeApartadorMode = normalizeBridgeApartadorMode(e.detail.mode);
     console.log(`⚡ [RespondRadar Bridge] Auto-Apartador actualizado: ${isFlashApartadorActive ? 'ACTIVO' : 'INACTIVO'} (Modo: ${activeApartadorMode})`);
+  });
+
+  const DEFAULT_PAUSA_TAG_ID_BY_SPACE = { '384258': 5179404 };
+  const KNOWN_TAG_IDS_BY_SPACE = {
+    '384258': {
+      'organico': 5039101,
+      'pausa': 5179404
+    }
+  };
+  let autoPausaTagEnabledBridge = false;
+  try {
+    autoPausaTagEnabledBridge = localStorage.getItem('__radar_auto_pausa_tag') === '1';
+  } catch (e) {}
+  const appliedPausaTagIdsBridge = new Set();
+  const inFlightPausaTagIdsBridge = new Set();
+  const workspaceTagsCacheBridge = new Map();
+  let workspaceTagsFetchedOnceBridge = false;
+
+  // Pre-cargar IDs conocidos del espacio actual
+  try {
+    const knownForSpace = KNOWN_TAG_IDS_BY_SPACE[String(apiSession.spaceId || '384258')];
+    if (knownForSpace) {
+      for (const [k, v] of Object.entries(knownForSpace)) {
+        workspaceTagsCacheBridge.set(k, { id: v, name: k.toUpperCase() });
+      }
+    }
+  } catch (e) {}
+
+  function recordWorkspaceTagsFromPayload(payload) {
+    try {
+      const list = Array.isArray(payload)
+        ? payload
+        : (Array.isArray(payload?.data) ? payload.data
+          : (Array.isArray(payload?.items) ? payload.items
+            : (Array.isArray(payload?.tags) ? payload.tags : [])));
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const nm = String(item.name || item.label || item.title || '').trim();
+        const rawId = item.id ?? item._id ?? item.tagId ?? null;
+        const id = (rawId !== null && rawId !== undefined && /^\d+$/.test(String(rawId))) ? Number(rawId) : rawId;
+        if (nm && id !== null && id !== undefined) {
+          workspaceTagsCacheBridge.set(nm.toLowerCase(), { id, name: nm });
+        }
+      }
+    } catch (e) {}
+  }
+
+  async function ensureWorkspaceTagsLoadedBridge(headers, spaceId) {
+    if (workspaceTagsFetchedOnceBridge) return;
+    workspaceTagsFetchedOnceBridge = true;
+    const targetSpace = String(spaceId || apiSession.spaceId || '384258');
+    const tagListUrls = [
+      'https://app.respond.io/api/v2/tag',
+      'https://app.respond.io/api/v2/tags',
+      `https://app.respond.io/api/v2/space/${targetSpace}/tags`
+    ];
+    for (const u of tagListUrls) {
+      try {
+        const r = await originalFetch(u, { method: 'GET', headers, credentials: 'include' }).catch(() => null);
+        if (r && r.ok) {
+          const j = await r.json().catch(() => null);
+          recordWorkspaceTagsFromPayload(j);
+          if (workspaceTagsCacheBridge.size > 2) break;
+        }
+      } catch (e) {}
+    }
+  }
+
+  async function resolvePausaTagIdBridge(headers, spaceId) {
+    const targetSpace = String(spaceId || apiSession.spaceId || '384258');
+    const cached = workspaceTagsCacheBridge.get('pausa');
+    if (cached && Number.isFinite(Number(cached.id))) return Number(cached.id);
+    if (DEFAULT_PAUSA_TAG_ID_BY_SPACE[targetSpace]) {
+      return DEFAULT_PAUSA_TAG_ID_BY_SPACE[targetSpace];
+    }
+    await ensureWorkspaceTagsLoadedBridge(headers, targetSpace);
+    const afterFetch = workspaceTagsCacheBridge.get('pausa');
+    if (afterFetch && Number.isFinite(Number(afterFetch.id))) return Number(afterFetch.id);
+    return null;
+  }
+
+  function extractContactTagsFromResponse(payload) {
+    const cd = payload?.data || payload?.contact || payload || {};
+    const rawList = Array.isArray(cd.tags)
+      ? cd.tags
+      : (Array.isArray(cd.tagIds) ? cd.tagIds
+        : (Array.isArray(cd.contactTags) ? cd.contactTags
+          : (Array.isArray(cd.tagNames) ? cd.tagNames : null)));
+    if (!Array.isArray(rawList)) return null;
+    const names = [];
+    const ids = [];
+    for (const t of rawList) {
+      if (typeof t === 'number' && Number.isFinite(t)) {
+        ids.push(t);
+      } else if (typeof t === 'string') {
+        const s = t.trim();
+        if (!s) continue;
+        if (/^\d+$/.test(s)) {
+          ids.push(Number(s));
+        } else {
+          names.push(s);
+          const mapped = workspaceTagsCacheBridge.get(s.toLowerCase());
+          if (mapped && Number.isFinite(Number(mapped.id))) ids.push(Number(mapped.id));
+        }
+      } else if (t && typeof t === 'object') {
+        const lbl = String(t.name || t.label || t.title || '').trim();
+        const rawTid = t.id ?? t.tagId ?? t._id;
+        if (lbl) names.push(lbl);
+        if (rawTid !== undefined && rawTid !== null && /^\d+$/.test(String(rawTid))) {
+          ids.push(Number(rawTid));
+        }
+      }
+    }
+    return { raw: rawList, names, ids: Array.from(new Set(ids)) };
+  }
+
+  window.addEventListener('RADAR_SET_AUTO_PAUSA_TAG', (e) => {
+    autoPausaTagEnabledBridge = Boolean(e.detail?.enabled);
+    console.log(`🏷️ [RespondRadar Bridge] Etiqueta PAUSA automática: ${autoPausaTagEnabledBridge ? 'ACTIVA' : 'INACTIVA'}`);
+  });
+
+  async function applyPausaTagApiBridge(cIdStr, spaceId, options = {}) {
+    const cleanId = String(cIdStr || '').trim();
+    if (!cleanId) return { ok: false, error: 'Missing contactId' };
+    const isForceRetry = Boolean(options && options.forceRecheck);
+    if (!isForceRetry && appliedPausaTagIdsBridge.has(cleanId)) return { ok: true, alreadyTagged: true };
+    if (inFlightPausaTagIdsBridge.has(cleanId)) return { ok: true, inFlight: true };
+    inFlightPausaTagIdsBridge.add(cleanId);
+
+    try {
+      const targetSpace = String(spaceId || apiSession.spaceId || '384258');
+      const headers = getFastApiHeaders(targetSpace);
+      const numId = Number(cleanId);
+      const pausaTagId = await resolvePausaTagIdBridge(headers, targetSpace);
+
+      // 1. Leer estado actual del contacto para preservar TODAS las etiquetas existentes (ej. ORGANICO = 5039101)
+      let parsedTags = null;
+      try {
+        const getRes = await originalFetch(`https://app.respond.io/api/v2/contact/${cleanId}`, {
+          method: 'GET',
+          headers,
+          credentials: 'include'
+        }).catch(() => null);
+        if (getRes && getRes.ok) {
+          const j = await getRes.json().catch(() => null);
+          parsedTags = extractContactTagsFromResponse(j);
+          // Si vinieron nombres sin ID numérico (ej. ["ORGANICO"]), cargar catálogo de tags para mapear a sus IDs
+          if (parsedTags && parsedTags.names.length > 0 && parsedTags.ids.length < parsedTags.names.length) {
+            await ensureWorkspaceTagsLoadedBridge(headers, targetSpace);
+            parsedTags = extractContactTagsFromResponse(j);
+          }
+        }
+      } catch (e) {}
+
+      const existingIds = parsedTags ? [...parsedTags.ids] : [];
+      const existingNames = parsedTags ? [...parsedTags.names] : [];
+
+      if (
+        (pausaTagId !== null && existingIds.includes(pausaTagId)) ||
+        existingNames.some(lbl => /^pausa$/i.test(lbl))
+      ) {
+        appliedPausaTagIdsBridge.add(cleanId);
+        const alreadyOut = { ok: true, alreadyTagged: true, contactId: cleanId, tagIds: existingIds };
+        window.__radarLastPausaTagResult = alreadyOut;
+        return alreadyOut;
+      }
+
+      // 2. Endpoint oficial exacto de Respond.io Web App:
+      // PUT https://app.respond.io/api/v2/contact/tags -> {"id":608043526,"name":"tags","value":[5039101,5179404]}
+      if (pausaTagId !== null && Number.isFinite(numId)) {
+        const mergedIds = Array.from(new Set([...existingIds, pausaTagId]));
+        const exactUrl = 'https://app.respond.io/api/v2/contact/tags';
+        const exactBody = { id: numId, name: 'tags', value: mergedIds };
+        try {
+          const res = await originalFetch(exactUrl, {
+            method: 'PUT',
+            headers,
+            credentials: 'include',
+            body: JSON.stringify(exactBody)
+          });
+          if (res && res.ok) {
+            appliedPausaTagIdsBridge.add(cleanId);
+            persistLearnedTagEndpoint({ url: exactUrl, method: 'PUT', verified: true }, exactBody);
+            const out = { ok: true, method: 'api', url: exactUrl, body: exactBody, status: res.status };
+            window.__radarLastPausaTagResult = out;
+            console.log(`🏷️ [RespondRadar API] Etiqueta "PAUSA" (${pausaTagId}) aplicada en backend para contacto ${cleanId} -> value=${JSON.stringify(mergedIds)}`);
+
+            // Re-verificación silenciosa post-workflow (+3.2s) por si un workflow (ej. ORGANICO OFICIAL) termina justo después
+            if (!isForceRetry && options?.schedulePostWorkflowCheck) {
+              setTimeout(() => {
+                applyPausaTagApiBridge(cleanId, targetSpace, { forceRecheck: true }).catch(() => {});
+              }, 3200);
+            }
+            return out;
+          }
+          console.warn(`⚠️ [RespondRadar API] PUT /api/v2/contact/tags respondió ${res ? res.status : 0} para ${cleanId}. Probando fallbacks...`);
+        } catch (e) {
+          console.warn(`⚠️ [RespondRadar API] Error en PUT /api/v2/contact/tags para ${cleanId}:`, e?.message || e);
+        }
+      }
+
+      // 3. Fallback si otro espacio usa un formato distinto o un endpoint capturado diferente
+      const mergedTagNames = Array.from(new Set([...existingNames, 'PAUSA']));
+      const fallbackCandidates = [];
+      if (apiSession.endpoints?.addTag?.url && !String(apiSession.endpoints.addTag.url).endsWith('/contact/tags')) {
+        let capUrl = String(apiSession.endpoints.addTag.url);
+        if (capUrl.startsWith('/')) capUrl = `https://app.respond.io${capUrl}`;
+        capUrl = capUrl.replace(/(\/contacts?\/)\d+/i, `$1${cleanId}`);
+        fallbackCandidates.push({
+          url: capUrl,
+          method: apiSession.endpoints.addTag.method || 'PUT',
+          body: pausaTagId !== null
+            ? { id: numId, name: 'tags', value: Array.from(new Set([...existingIds, pausaTagId])) }
+            : { tags: mergedTagNames }
+        });
+      }
+      fallbackCandidates.push(
+        { url: `https://app.respond.io/api/v2/contact/${cleanId}/tags`, method: 'PUT', body: { tags: mergedTagNames } },
+        { url: `https://app.respond.io/api/v2/contact/${cleanId}/tag`, method: 'POST', body: ['PAUSA'] }
+      );
+
+      const attemptStatuses = [];
+      for (const cand of fallbackCandidates) {
+        try {
+          const res = await originalFetch(cand.url, {
+            method: cand.method,
+            headers,
+            credentials: 'include',
+            body: JSON.stringify(cand.body)
+          });
+          attemptStatuses.push(`${cand.method} ${cand.url.replace('https://app.respond.io', '')}=${res ? res.status : 0}`);
+          if (res && res.ok) {
+            appliedPausaTagIdsBridge.add(cleanId);
+            const out = { ok: true, method: 'api', url: cand.url, body: cand.body, attempts: attemptStatuses };
+            window.__radarLastPausaTagResult = out;
+            console.log(`🏷️ [RespondRadar API] Etiqueta "PAUSA" aplicada vía fallback para contacto ${cleanId} (${cand.method} ${cand.url}).`);
+            return out;
+          }
+        } catch (e) {
+          attemptStatuses.push(`${cand.method} ERR`);
+        }
+      }
+
+      const failOut = { ok: false, attempts: attemptStatuses, contactId: cleanId, pausaTagId };
+      window.__radarLastPausaTagResult = failOut;
+      console.warn(`⚠️ [RespondRadar API] No se pudo aplicar PAUSA en backend para ${cleanId} [${attemptStatuses.join(', ')}].`);
+      return failOut;
+    } finally {
+      inFlightPausaTagIdsBridge.delete(cleanId);
+    }
+  }
+
+  window.RespondRadarApplyPausaTag = (contactId) => {
+    let targetId = String(contactId || '').trim();
+    if (!targetId) {
+      const m = window.location.pathname.match(/\/inbox\/(\d+)/);
+      if (m && m[1]) targetId = m[1];
+    }
+    return applyPausaTagApiBridge(targetId, apiSession.spaceId, { forceRecheck: true });
+  };
+
+  window.addEventListener('RADAR_APPLY_PAUSA_TAG_API', async (e) => {
+    const detail = e.detail || {};
+    const isEnabledNow = Boolean(
+      detail.forceEnabled ||
+      autoPausaTagEnabledBridge ||
+      (() => { try { return localStorage.getItem('__radar_auto_pausa_tag') === '1'; } catch (err) { return false; } })()
+    );
+    if (!detail.conversationId || !isEnabledNow) return;
+    await applyPausaTagApiBridge(String(detail.conversationId), detail.spaceId || apiSession.spaceId, { schedulePostWorkflowCheck: true });
   });
 
   window.addEventListener('RADAR_SET_APARTADOR_MODE', (e) => {
@@ -1534,6 +1885,7 @@
     let resolvedContactName = name || `Lead #${cIdStr}`;
     let cAssigneeId = '';
     let isBot = false;
+    let contactData = null;
 
     // 🛡️ PASO 1 (AUDITORÍA ULTRA-RÁPIDA ANTES DE TOCAR EL CHAT):
     // 1. Leemos primero GET /contact (que ya viene pre-cargado en RAM desde "Conversation opened" / clic en anuncio, o tarda ~250ms solo).
@@ -1541,7 +1893,7 @@
     // 3. Si el contacto nació en Respond.io hace menos de 2 minutos (< 120s) y está en New Lead / sin etapa, es físicamente imposible que tenga un auto-close de días atrás -> ¡Disparo inmediato sin esperar el lento GET /conversations!
     // 4. Solo si el contacto tiene más de 2 minutos (entre 2 y 15 min) o no trae fecha de creación, consultamos GET /conversations por seguridad adicional.
     try {
-      const contactData = await prefetchContactAudit(cIdStr, targetSpace);
+      contactData = await prefetchContactAudit(cIdStr, targetSpace);
 
       const KNOWN_BOT_IDS = KNOWN_BOT_IDS_BRIDGE;
 
@@ -1868,6 +2220,14 @@
 
     const overallOk = firstConfirmedOk || sendDispatched;
     console.log(`🚀 [RespondRadar API Takeover] Resultado ultra-rápido para "${resolvedContactName}" (${cIdStr}):`, results);
+
+    const isAutoPausaActiveNow = Boolean(
+      autoPausaTagEnabledBridge ||
+      (() => { try { return localStorage.getItem('__radar_auto_pausa_tag') === '1'; } catch (e) { return false; } })()
+    );
+    if (overallOk && isAutoPausaActiveNow) {
+      applyPausaTagApiBridge(cIdStr, targetSpace, { schedulePostWorkflowCheck: true }).catch(() => {});
+    }
 
     // -----------------------------------------------------------------------
     // Bloqueo Anti-Workflow Seguro (5 Olas de Precisión desde +250ms)

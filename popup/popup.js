@@ -23,6 +23,7 @@ let planPricesConfig = {
   currency: 'EUR'
 };
 let isKeyboardNavEnabled = true;
+let isAutoPausaTagEnabled = false;
 let radarOperatorName = '';
 
 function getPopupAdvisorDisplayName() {
@@ -106,6 +107,7 @@ async function initData() {
     'commissionConfig',
     'planPricesConfig',
     'keyboardNavigationEnabled',
+    'autoPausaTagEnabled',
     'radarOperatorName'
   ]);
   watchedLeads = data.watchedLeads || {};
@@ -121,6 +123,9 @@ async function initData() {
   }
   if (data.keyboardNavigationEnabled !== undefined) {
     isKeyboardNavEnabled = !!data.keyboardNavigationEnabled;
+  }
+  if (data.autoPausaTagEnabled !== undefined) {
+    isAutoPausaTagEnabled = !!data.autoPausaTagEnabled;
   }
   if (data.commissionConfig) {
     commissionConfig = { ...commissionConfig, ...data.commissionConfig };
@@ -673,6 +678,13 @@ function setupEventListeners() {
     updateKeyboardNavUI();
   });
 
+  const autoPausaTagBtn = document.getElementById('toggle-auto-pausa-tag-btn');
+  autoPausaTagBtn?.addEventListener('click', async () => {
+    isAutoPausaTagEnabled = !isAutoPausaTagEnabled;
+    await chrome.storage.local.set({ autoPausaTagEnabled: isAutoPausaTagEnabled });
+    updateAutoPausaTagUI();
+  });
+
   const btnMarkAll = document.getElementById('btn-mark-all-read');
   btnMarkAll?.addEventListener('click', () => {
     markAllAsRead();
@@ -682,6 +694,7 @@ function setupEventListeners() {
   updateSoundUI();
   updateWidgetVisibilityUI();
   updateKeyboardNavUI();
+  updateAutoPausaTagUI();
 }
 
 let currentView = 'leads';
@@ -1197,6 +1210,21 @@ function updateKeyboardNavUI() {
     if (icon) icon.innerHTML = window.RadarIcons?.render('x', 15) || '';
     if (label) label.innerText = 'Navegación con Teclado Desactivada';
     navSwitch?.classList.remove('active');
+  }
+}
+
+function updateAutoPausaTagUI() {
+  const icon = document.getElementById('auto-pausa-tag-icon');
+  const label = document.getElementById('auto-pausa-tag-label');
+  const sw = document.getElementById('auto-pausa-tag-custom-switch');
+  if (isAutoPausaTagEnabled) {
+    if (icon) icon.innerHTML = window.RadarIcons?.render('tag', 15) || '🏷️';
+    if (label) label.innerText = 'Etiqueta "PAUSA" Automática Activa';
+    sw?.classList.add('active');
+  } else {
+    if (icon) icon.innerHTML = window.RadarIcons?.render('tag', 15) || '🏷️';
+    if (label) label.innerText = 'Etiqueta "PAUSA" Automática Desactivada';
+    sw?.classList.remove('active');
   }
 }
 
@@ -2165,6 +2193,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (changes.keyboardNavigationEnabled !== undefined) {
       isKeyboardNavEnabled = !!changes.keyboardNavigationEnabled.newValue;
       updateKeyboardNavUI();
+    }
+    if (changes.autoPausaTagEnabled !== undefined) {
+      isAutoPausaTagEnabled = Boolean(changes.autoPausaTagEnabled.newValue);
+      updateAutoPausaTagUI();
     }
     if (changes.planPricesConfig) {
       planPricesConfig = { ...planPricesConfig, ...(changes.planPricesConfig.newValue || {}) };

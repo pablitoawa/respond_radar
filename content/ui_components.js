@@ -11,6 +11,7 @@ function renderApartadorToolsControls(prefix) {
   const iconStop = window.RadarIcons?.render('stopCircle', 12) || '🛑';
   const iconUser = window.RadarIcons?.render('user', 12) || '🧑';
   const iconLock = window.RadarIcons?.render('lock', 11) || '🔒';
+  const iconTag = window.RadarIcons?.render('tag', 11) || '🏷️';
 
   const curMode = typeof normalizeRadarApartadorMode === 'function'
     ? normalizeRadarApartadorMode(flashApartadorState.mode || (typeof radarApartadorMode === 'string' && radarApartadorMode) || 'flash')
@@ -28,47 +29,66 @@ function renderApartadorToolsControls(prefix) {
   const remoteModeText = activeLock.modeLabel ||
     (typeof getRadarApartadorModeMeta === 'function' ? getRadarApartadorModeMeta(activeLock.mode || 'flash').badgeText : '⚡ Flash');
 
-  let liveStatusClass = '';
-  let liveStatusHtml = '<span>⚪ Bot libre · Listo para iniciar</span>';
+  let liveStatusClass = 'idle';
+  let liveStatusHtml = '<span class="rf-ap-dot"></span><span>Libre · Listo</span>';
   if (flashApartadorState.active) {
     liveStatusClass = 'mine';
-    liveStatusHtml = `<span>🟢 Tu turno · <strong>${escapeHtml(curMeta.badgeText)}</strong></span>`;
+    liveStatusHtml = `<span class="rf-ap-dot"></span><span>Activo · ${escapeHtml(curMeta.shortLabel)}</span>`;
   } else if (isRemoteBusy) {
     liveStatusClass = 'busy';
-    liveStatusHtml = `<span>🔒 <strong>${escapeHtml(activeLock.userName)}</strong> · ${escapeHtml(remoteModeText)}</span>`;
+    liveStatusHtml = `<span class="rf-ap-dot"></span><span>${escapeHtml(activeLock.userName)} · ${escapeHtml(remoteModeText)}</span>`;
   }
 
   const isFlashBlocked = forcedRule === 'human' || forcedRule === 'human_agile' || forcedRule === 'human_natural';
   const agileSecStr = (typeof getRadarHumanAgileSeconds === 'function' ? getRadarHumanAgileSeconds() : 3.0).toFixed(1);
   const chosenHumanSub = 'human_agile';
-  const chosenHumanLabel = `Ágil (${agileSecStr}s)`;
+  const pausaOn = typeof isAutoPausaTagEnabled === 'function' ? isAutoPausaTagEnabled() : false;
 
   return `
-    <div class="rf-live-turn-chip ${liveStatusClass}" id="rf-live-turn-chip-${prefix}">
-      ${liveStatusHtml}
-    </div>
-    <div class="rf-agile-time-row" id="rf-agile-time-row-${prefix}">
-      <span class="rf-agile-time-lbl">⏱️ Demora Ágil:</span>
-      <div class="rf-agile-time-ctrl">
-        <input type="text" inputmode="decimal" maxlength="5" id="rf-agile-sec-input-${prefix}" class="rf-agile-sec-input" value="${agileSecStr}" title="Segundos en Modo Ágil (ej: 2.6, 3, 3.5)">
-        <span class="rf-agile-time-unit">s</span>
+    <div class="rf-ap-card" id="rf-ap-card-${prefix}">
+      <div class="rf-ap-header">
+        <span class="rf-ap-title">${iconZap} <span>AUTO-APARTADOR</span></span>
+        <span class="rf-ap-status ${liveStatusClass}" id="rf-live-turn-chip-${prefix}">${liveStatusHtml}</span>
+      </div>
+      ${forcedRule !== 'any' ? `<div class="rf-ap-lock-note">${iconLock} <span>Admin activó Solo Modo Humano</span></div>` : ''}
+      ${flashApartadorState.active ? `
+        <button type="button" class="rf-ap-stop-btn" id="rf-stop-apartador-${prefix}">
+          ${iconStop} <span>Detener (${escapeHtml(curMeta.shortLabel)})</span>
+        </button>
+      ` : `
+        <div class="rf-ap-mode-grid">
+          <button type="button" class="rf-ap-mode-btn is-flash" id="rf-start-flash-${prefix}" ${isFlashBlocked ? 'disabled title="Solo Modo Humano permitido por Admin"' : 'title="Iniciar Apartador Flash (0ms)"'}>
+            <span class="rf-ap-mode-top">${iconZap} <span>Flash</span></span>
+            <span class="rf-ap-mode-sub">Instantáneo · 0ms</span>
+          </button>
+          <button type="button" class="rf-ap-mode-btn is-agile" id="rf-start-human-${prefix}" data-human-sub="${chosenHumanSub}" title="Iniciar Ágil (${agileSecStr}s)">
+            <span class="rf-ap-mode-top">${iconUser} <span>Ágil</span></span>
+            <span class="rf-ap-mode-sub" id="rf-start-human-sub-${prefix}">Humano · ${agileSecStr}s</span>
+          </button>
+        </div>
+      `}
+      <div class="rf-ap-options">
+        <div class="rf-ap-opt-row" id="rf-agile-time-row-${prefix}">
+          <div class="rf-ap-opt-info">
+            <span class="rf-ap-opt-name">⏱️ Demora Ágil</span>
+            <span class="rf-ap-opt-desc">Segundos en modo humano</span>
+          </div>
+          <div class="rf-agile-time-ctrl">
+            <input type="text" inputmode="decimal" maxlength="5" id="rf-agile-sec-input-${prefix}" class="rf-agile-sec-input" value="${agileSecStr}" title="Segundos en Modo Ágil (ej: 2.2, 2.6, 3.0)">
+            <span class="rf-agile-time-unit">s</span>
+          </div>
+        </div>
+        <button type="button" class="rf-ap-opt-row rf-ap-pausa-btn ${pausaOn ? 'is-active' : ''}" id="rf-auto-pausa-toggle-${prefix}" title="Aplicar etiqueta PAUSA automáticamente al tomar leads (Flash y Ágil)">
+          <div class="rf-ap-opt-info">
+            <span class="rf-ap-opt-name">${iconTag} <span>Etiqueta PAUSA</span></span>
+            <span class="rf-ap-opt-desc" id="rf-auto-pausa-desc-${prefix}">${pausaOn ? 'Activa al tomar leads' : 'Opcional (desactivada)'}</span>
+          </div>
+          <span class="rf-ap-switch ${pausaOn ? 'is-on' : ''}" id="rf-auto-pausa-switch-${prefix}">
+            <span class="rf-ap-switch-knob"></span>
+          </span>
+        </button>
       </div>
     </div>
-    ${forcedRule !== 'any' ? `<div style="font-size:10px;color:#fde68a;margin-bottom:6px;display:flex;align-items:center;gap:4px;">${iconLock} <span>Admin activó Solo Modo Humano</span></div>` : ''}
-    ${flashApartadorState.active ? `
-      <button type="button" class="rf-tool-btn rf-btn-flash" id="rf-stop-apartador-${prefix}" style="width: 100%; margin-bottom: 6px; border-color: rgba(239, 68, 68, 0.5); color: #fca5a5;">
-        ${iconStop} <span>Detener (${escapeHtml(curMeta.shortLabel)})</span>
-      </button>
-    ` : `
-      <div class="rf-apartador-dual-row">
-        <button type="button" class="rf-tool-btn rf-btn-flash" id="rf-start-flash-${prefix}" ${isFlashBlocked ? 'disabled title="Solo Modo Humano permitido por Admin"' : 'title="Iniciar Apartador Flash (0ms)"'}>
-          ${iconZap} <span>Apartador Flash</span>
-        </button>
-        <button type="button" class="rf-tool-btn rf-btn-human" id="rf-start-human-${prefix}" data-human-sub="${chosenHumanSub}" title="Iniciar ${chosenHumanLabel}">
-          ${iconUser} <span>${escapeHtml(chosenHumanLabel)}</span>
-        </button>
-      </div>
-    `}
   `;
 }
 
@@ -90,8 +110,8 @@ function bindApartadorToolsControls(prefix, closePanelFn) {
       }
       const secStr = cleanSec.toFixed(1);
       if (finalizeInput) rfAgileInput.value = secStr;
-      const startBtnSpan = document.querySelector(`#rf-start-human-${prefix} span`);
-      if (startBtnSpan) startBtnSpan.textContent = `Ágil (${secStr}s)`;
+      const startBtnSub = document.getElementById(`rf-start-human-sub-${prefix}`);
+      if (startBtnSub) startBtnSub.textContent = `Humano · ${secStr}s`;
       if (typeof renderFlashApartadorHUD === 'function' && flashApartadorState?.active) {
         renderFlashApartadorHUD();
       }
@@ -110,6 +130,18 @@ function bindApartadorToolsControls(prefix, closePanelFn) {
     rfAgileInput.addEventListener('change', () => commitRfAgileSec(true));
     rfAgileInput.addEventListener('blur', () => commitRfAgileSec(true));
   }
+
+  document.getElementById(`rf-auto-pausa-toggle-${prefix}`)?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const curVal = typeof isAutoPausaTagEnabled === 'function' ? isAutoPausaTagEnabled() : false;
+    const nextVal = typeof setAutoPausaTagEnabledLocal === 'function' ? setAutoPausaTagEnabledLocal(!curVal, true) : !curVal;
+    const btnEl = document.getElementById(`rf-auto-pausa-toggle-${prefix}`);
+    const swEl = document.getElementById(`rf-auto-pausa-switch-${prefix}`);
+    const descEl = document.getElementById(`rf-auto-pausa-desc-${prefix}`);
+    btnEl?.classList.toggle('is-active', nextVal);
+    swEl?.classList.toggle('is-on', nextVal);
+    if (descEl) descEl.textContent = nextVal ? 'Activa al tomar leads' : 'Opcional (desactivada)';
+  });
 
   document.getElementById(`rf-start-flash-${prefix}`)?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -301,15 +333,11 @@ function updateWidgetUI() {
 
             <!-- TAB 2: HERRAMIENTAS Y FLASH -->
             <div class="rf-tab-content ${activeFollowPopoverTab === 'tools' ? 'active' : ''}" id="rf-popover-tab-tools">
-              <div class="rf-module-card">
-                <span class="rf-section-tag">Automatización & Bot</span>
-                <button type="button" class="rf-tool-btn rf-btn-stop-ai" id="radar-popover-bot-off-btn" style="width: 100%; margin-bottom: 8px;" title="Apagar el bot completamente para este chat (Bot Status: OFF)">
-                  <span style="display: flex; align-items: center; gap: 7px;">${iconBotOff} <span>Apagar Bot (Bot Off)</span></span>
-                  <span class="rf-tool-status stop-ai">BOT OFF</span>
-                </button>
-                ${renderApartadorToolsControls('popover')}
-                <button type="button" class="rf-tool-btn" id="radar-popover-opname-btn" style="width: 100%; font-size: 11.5px; opacity: 0.9;">
-                  ${iconUser} <span>Operador: ${escapeHtml((typeof getRadarOperatorName === 'function' && getRadarOperatorName()) || 'Sin nombre')} (Cambiar)</span>
+              ${renderApartadorToolsControls('popover')}
+              <div class="rf-module-card rf-tools-compact-card">
+                <button type="button" class="rf-tool-btn rf-btn-op-compact" id="radar-popover-opname-btn">
+                  <span>${iconUser} Operador: <strong>${escapeHtml((typeof getRadarOperatorName === 'function' && getRadarOperatorName()) || 'Sin nombre')}</strong></span>
+                  <span class="rf-tool-pill-mini">Cambiar</span>
                 </button>
               </div>
             </div>
@@ -586,17 +614,12 @@ function updateWidgetUI() {
 
           <!-- TAB 2: HERRAMIENTAS RADAR -->
           <div class="rf-tab-content ${activeFloatingMenuTab === 'tools' ? 'active' : ''}" id="rf-tab-tools">
-            <div class="rf-module-card">
-              <span class="rf-section-tag">Asistente & Auto-Apartador</span>
+            ${renderApartadorToolsControls('menu')}
+            <div class="rf-module-card rf-tools-compact-card">
               <div class="rf-tools-list">
-                <button class="rf-tool-btn rf-btn-stop-ai" id="rf-bot-off-btn" title="Apagar el bot completamente para este chat (Bot Status: OFF)">
-                  <span style="display: flex; align-items: center; gap: 7px;">${iconBotOff} <span>Apagar Bot (Bot Off)</span></span>
-                  <span class="rf-tool-status stop-ai">BOT OFF</span>
-                </button>
-                ${renderApartadorToolsControls('menu')}
-                <button class="rf-tool-btn" id="rf-opname-btn">
-                  <span>${iconUser} Operador: ${escapeHtml((typeof getRadarOperatorName === 'function' && getRadarOperatorName()) || 'Sin nombre')}</span>
-                  <span class="rf-tool-status off">CAMBIAR</span>
+                <button class="rf-tool-btn rf-btn-op-compact" id="rf-opname-btn">
+                  <span>${iconUser} Operador: <strong>${escapeHtml((typeof getRadarOperatorName === 'function' && getRadarOperatorName()) || 'Sin nombre')}</strong></span>
+                  <span class="rf-tool-pill-mini">Cambiar</span>
                 </button>
               </div>
             </div>

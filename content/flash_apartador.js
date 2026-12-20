@@ -887,6 +887,38 @@ async function sendFlashKingGreeting(conversationId = null, options = {}) {
   return { ok, sent, assigned };
 }
 
+// -------------------------------------------------------------------------
+// Etiquetado Automático Opcional "PAUSA" en Backend API (Flash y Humano Ágil, sin DOM)
+// -------------------------------------------------------------------------
+const pausaTaggedConversationIds = new Set();
+
+function dispatchAutoPausaTagBackend(conversationId, delayMs = 0) {
+  const cId = String(conversationId || '').trim();
+  if (!cId) return false;
+  if (typeof isAutoPausaTagEnabled === 'function' && !isAutoPausaTagEnabled()) return false;
+  if (pausaTaggedConversationIds.has(cId)) return false;
+  pausaTaggedConversationIds.add(cId);
+
+  const fire = () => {
+    try {
+      window.dispatchEvent(new CustomEvent('RADAR_APPLY_PAUSA_TAG_API', {
+        detail: {
+          conversationId: cId,
+          spaceId: (typeof apiSessionState !== 'undefined' && apiSessionState?.spaceId) ? apiSessionState.spaceId : '384258',
+          forceEnabled: true
+        }
+      }));
+    } catch (e) {}
+  };
+
+  if (delayMs > 0) {
+    setTimeout(fire, delayMs);
+  } else {
+    fire();
+  }
+  return true;
+}
+
 
 // -------------------------------------------------------------------------
 // HUD Flotante del Auto-Apartador Flash
@@ -1797,6 +1829,11 @@ async function runFlashApartadorStep() {
 
           // 🛡️ Guardián Anti-Workflow DOM Activo (7 segundos)
           startDomAntiWorkflowWatchdog(targetCId);
+
+          // 🏷️ Etiqueta "PAUSA" opcional vía Backend API (sin tocar DOM, tanto en Flash como en Humano Ágil)
+          if (typeof isAutoPausaTagEnabled === 'function' && isAutoPausaTagEnabled()) {
+            dispatchAutoPausaTagBackend(targetCId, humanProfile ? randomHumanJitterMs(320, 620) : 0);
+          }
         } else if (domResult?.reason === 'taken_by_human') {
           console.log(`⏩ [FlashApartador] Respetando toma de ${domResult.takenBy || 'compañero'} en ${targetInfo.name}.`);
           flashApartadorState.skippedCount++;

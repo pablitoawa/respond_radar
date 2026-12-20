@@ -155,6 +155,15 @@ chrome.storage.onChanged.addListener((changes, area) => {
         renderFlashApartadorHUD();
       }
     }
+    if (changes.autoPausaTagEnabled !== undefined) {
+      if (typeof setAutoPausaTagEnabledLocal === 'function') {
+        setAutoPausaTagEnabledLocal(Boolean(changes.autoPausaTagEnabled.newValue), false);
+      } else {
+        autoPausaTagEnabled = Boolean(changes.autoPausaTagEnabled.newValue);
+        window.dispatchEvent(new CustomEvent('RADAR_SET_AUTO_PAUSA_TAG', { detail: { enabled: autoPausaTagEnabled } }));
+      }
+      if (typeof updateWidgetUI === 'function') updateWidgetUI();
+    }
   }
 });
 

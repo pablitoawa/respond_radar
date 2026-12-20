@@ -4,6 +4,7 @@ const DEFAULT_FLASH_GREETING = "Hola, cómo estás? De donde eres y qué edad ti
 var FLASH_GREETING_MESSAGE = DEFAULT_FLASH_GREETING;
 var radarApartadorMode = 'flash';
 var radarHumanAgileSeconds = 3.0;
+var autoPausaTagEnabled = false;
 var radarGlobalTurnState = { activeLock: null, config: null, userRule: null, broadcast: null, serverNowMs: Date.now() };
 
 function normalizeRadarAgileSeconds(raw) {
@@ -39,6 +40,36 @@ function setRadarHumanAgileSecondsLocal(nextSeconds, persist = true) {
         safeStorageSet({ radarHumanAgileSeconds: clean });
       } else if (chrome?.storage?.local) {
         chrome.storage.local.set({ radarHumanAgileSeconds: clean });
+      }
+    } catch (e) {}
+  }
+  return clean;
+}
+
+function isAutoPausaTagEnabled() {
+  if (typeof autoPausaTagEnabled === 'boolean') return autoPausaTagEnabled;
+  try {
+    return localStorage.getItem('__radar_auto_pausa_tag') === '1';
+  } catch (e) {}
+  return false;
+}
+
+function setAutoPausaTagEnabledLocal(nextVal, persist = true) {
+  const clean = Boolean(nextVal);
+  autoPausaTagEnabled = clean;
+  try {
+    localStorage.setItem('__radar_auto_pausa_tag', clean ? '1' : '0');
+    sessionStorage.setItem('__radar_auto_pausa_tag', clean ? '1' : '0');
+  } catch (e) {}
+  try {
+    window.dispatchEvent(new CustomEvent('RADAR_SET_AUTO_PAUSA_TAG', { detail: { enabled: clean } }));
+  } catch (e) {}
+  if (persist) {
+    try {
+      if (typeof safeStorageSet === 'function') {
+        safeStorageSet({ autoPausaTagEnabled: clean });
+      } else if (chrome?.storage?.local) {
+        chrome.storage.local.set({ autoPausaTagEnabled: clean });
       }
     } catch (e) {}
   }
@@ -88,6 +119,8 @@ try {
   if (lsMode) radarApartadorMode = normalizeRadarApartadorMode(lsMode);
   const lsSec = localStorage.getItem('__radar_agile_seconds');
   if (lsSec) radarHumanAgileSeconds = normalizeRadarAgileSeconds(lsSec);
+  const lsAutoPausa = localStorage.getItem('__radar_auto_pausa_tag');
+  if (lsAutoPausa === '1' || lsAutoPausa === 'true') autoPausaTagEnabled = true;
 } catch (e) {}
 const VIP_TARGET_CHAT_IDS = [
   "548074609",
@@ -890,7 +923,7 @@ function estimateChatAgeDays(timeStr) {
 
 async function loadStoredData() {
   try {
-    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled', 'radarOperatorName', 'radarApartadorMode', 'radarHumanAgileSeconds']);
+    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled', 'radarOperatorName', 'radarApartadorMode', 'radarHumanAgileSeconds', 'autoPausaTagEnabled']);
     watchedLeads = data.watchedLeads || {};
     phraseTrackedLeads = data.phraseTrackedLeads || {};
     autoAssignQueue = data.autoAssignQueue || {};
@@ -916,6 +949,12 @@ async function loadStoredData() {
       sessionStorage.setItem('__radar_apartador_mode', resolvedMode);
       if (!storageMode && lsMode) safeStorageSet({ radarApartadorMode: resolvedMode });
       window.dispatchEvent(new CustomEvent('RADAR_SET_APARTADOR_MODE', { detail: { mode: resolvedMode } }));
+    } catch (e) {}
+    try {
+      const resolvedAutoPausa = data.autoPausaTagEnabled !== undefined
+        ? Boolean(data.autoPausaTagEnabled)
+        : (localStorage.getItem('__radar_auto_pausa_tag') === '1');
+      setAutoPausaTagEnabledLocal(resolvedAutoPausa, false);
     } catch (e) {}
     try {
       const hasStorageSec = data.radarHumanAgileSeconds !== undefined && data.radarHumanAgileSeconds !== null && String(data.radarHumanAgileSeconds).trim() !== '';
