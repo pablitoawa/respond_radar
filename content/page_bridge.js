@@ -13,6 +13,8 @@
     spaceId: '384258',
     userId: '76248775',
     userName: 'Daniela Tacuri',
+    verifiedUserId: null,
+    verifiedUserName: '',
     orgId: '378238',
     timezone: 'America/Bogota',
     teamId: 52147,
@@ -175,8 +177,16 @@
       if (ajsTraits) {
         try {
           const traits = JSON.parse(ajsTraits);
-          if (traits.userId) apiSession.userId = String(traits.userId);
-          if (traits.displayName) apiSession.userName = traits.displayName;
+          const traitUid = traits.userId || traits.id;
+          const traitName = traits.displayName || traits.name || traits.fullName || [traits.firstName, traits.lastName].filter(Boolean).join(' ').trim();
+          if (traitUid) {
+            apiSession.userId = String(traitUid);
+            apiSession.verifiedUserId = String(traitUid);
+          }
+          if (traitName) {
+            apiSession.userName = traitName;
+            apiSession.verifiedUserName = traitName;
+          }
           if (traits.currentSpaceId) apiSession.spaceId = String(traits.currentSpaceId);
           console.log(`👤 [RespondRadar API] Asesor identificado vía ajs_user_traits: "${apiSession.userName}" (ID: ${apiSession.userId})`);
         } catch (e) { }
@@ -184,19 +194,44 @@
 
       // 2. Fallback ajs_user_id
       const ajsUserId = localStorage.getItem('ajs_user_id');
-      if (ajsUserId && !apiSession.userId) {
+      if (ajsUserId) {
         try {
-          apiSession.userId = String(JSON.parse(ajsUserId));
+          const parsedUid = String(JSON.parse(ajsUserId));
+          if (parsedUid && !apiSession.verifiedUserId) {
+            apiSession.userId = parsedUid;
+            apiSession.verifiedUserId = parsedUid;
+          }
         } catch (e) {
-          apiSession.userId = String(ajsUserId).replace(/^"|"$/g, '');
+          const rawUid = String(ajsUserId).replace(/^"|"$/g, '');
+          if (rawUid && !apiSession.verifiedUserId) {
+            apiSession.userId = rawUid;
+            apiSession.verifiedUserId = rawUid;
+          }
         }
       }
 
-      // 3. Obtener token directo de ID_TOKEN
+      // 3. Obtener token directo de ID_TOKEN y decodificar identidad activa del JWT si existe
       const idToken = localStorage.getItem('ID_TOKEN');
       if (idToken) {
         apiSession.token = `Bearer ${idToken}`;
         apiSession.authHeaders['authorization'] = apiSession.token;
+        try {
+          const jwtParts = idToken.split('.');
+          if (jwtParts.length === 3) {
+            const b64 = jwtParts[1].replace(/-/g, '+').replace(/_/g, '/');
+            const payload = JSON.parse(atob(b64));
+            const jwtUid = payload?.userId || payload?.user_id || payload?.sub;
+            const jwtName = payload?.name || [payload?.given_name, payload?.family_name].filter(Boolean).join(' ').trim();
+            if (jwtUid && !apiSession.verifiedUserId && !String(jwtUid).includes('|')) {
+              apiSession.userId = String(jwtUid);
+              apiSession.verifiedUserId = String(jwtUid);
+            }
+            if (jwtName && !apiSession.verifiedUserName) {
+              apiSession.userName = jwtName;
+              apiSession.verifiedUserName = jwtName;
+            }
+          }
+        } catch (e) {}
       }
 
       const storageList = [localStorage, sessionStorage];
@@ -429,6 +464,12 @@
           recordWorkspaceTagsFromPayload(data);
         }).catch(() => {});
       }
+      if (!isFlashApartadorActive && response && response.ok && /inbox|contact|conversation/i.test(lowerResUrl)) {
+        const snapBodyStr = typeof init?.body === 'string' ? init.body : null;
+        response.clone().json().then(data => {
+          captureMineSnapshotFromInboxResponse(url, snapBodyStr, data);
+        }).catch(() => {});
+      }
       if (!isFlashApartadorActive && (url.includes('/user') || url.includes('/me') || url.includes('/profile') || url.includes('/member'))) {
         response.clone().json().then(data => {
           findAdvisorUserId(data);
@@ -471,6 +512,19 @@
         analyzeNetworkRequest(this.__radarUrl, this.__radarMethod, this.__radarHeaders, xhrBodyStr);
       }
     } catch (e) { }
+    if (!isFlashApartadorActive && this.__radarUrl && /inbox|contact|conversation/i.test(String(this.__radarUrl))) {
+      const snapXhrUrl = this.__radarUrl;
+      const snapXhrBody = typeof body === 'string' ? body : null;
+      this.addEventListener('load', function () {
+        if (this.status < 200 || this.status >= 300) return;
+        try {
+          let parsedRes = null;
+          if (this.responseType === 'json' && this.response) parsedRes = this.response;
+          else if ((this.responseType === '' || this.responseType === 'text') && this.responseText) parsedRes = JSON.parse(this.responseText);
+          if (parsedRes) captureMineSnapshotFromInboxResponse(snapXhrUrl, snapXhrBody, parsedRes);
+        } catch (e) {}
+      });
+    }
     return originalXHRSend.apply(this, arguments);
   };
 
@@ -1328,18 +1382,746 @@
     return false;
   }
 
+  // =========================================================================
+  // Monitor de Acciones de Cuenta (por sesión activa + Snapshot respaldo)
+  // =========================================================================
+  const actAgentCache = new Map();
+  const actTagCache = new Map();
+  const actLifecycleCache = new Map();
+  const actFieldCache = new Map();
+  const actContactCache = new Map();
+  const actRecentTagActs = new Map();
+  const actRecentFieldActs = new Map();
+  const actRecentNewEntry = new Map();
+  const actWsLookupTimes = new Map();
+  const actRecentTagActIds = new Set();
+  let lastActMetaSyncAt = 0;
+  let lastActUsersFetchAt = 0;
+  let lastActFieldsFetchAt = 0;
+
+  function actDisplayName(u) {
+    if (!u || typeof u !== 'object') return '';
+    return [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || String(u.displayName || u.fullName || u.name || '').trim();
+  }
+
+  function isActivityBotUser(idVal, nameVal, objVal) {
+    const id = String(idVal || '').trim();
+    if (id && (KNOWN_BOT_IDS_BRIDGE.includes(id) || id.toLowerCase().startsWith('ai'))) return true;
+    const role = String(objVal?.role || objVal?.type || '').toLowerCase();
+    if (role === 'ai_agent' || role === 'bot' || role === 'system' || objVal?.isBot === true) return true;
+    const n = String(nameVal || '').trim().toLowerCase();
+    return Boolean(
+      n === 'sales agent' ||
+      n === 'sales_agent' ||
+      n === 'ai agent' ||
+      n === 'ai_agent' ||
+      n.includes('agente ia') ||
+      n.includes('asistente ia') ||
+      n === 'bot' ||
+      n === 'system'
+    );
+  }
+
+  function refreshLoggedUserFromApp(emitIfUpdated = true) {
+    let changed = false;
+    try {
+      const store = window.$app?.$store;
+      const storeUser = store?.getters?.['users/current/user'];
+      const storeUid = store?.getters?.['users/current/id'] ?? storeUser?.id;
+      if (storeUid !== undefined && storeUid !== null && String(storeUid).trim()) {
+        const uid = String(storeUid).trim();
+        if (apiSession.verifiedUserId !== uid || apiSession.userId !== uid) {
+          apiSession.userId = uid;
+          apiSession.verifiedUserId = uid;
+          changed = true;
+        }
+      }
+      const sName = actDisplayName(storeUser);
+      if (sName && (apiSession.verifiedUserName !== sName || apiSession.userName !== sName)) {
+        apiSession.userName = sName;
+        apiSession.verifiedUserName = sName;
+        changed = true;
+      }
+    } catch (e) {}
+
+    try {
+      if (!apiSession.verifiedUserId || !apiSession.verifiedUserName) {
+        const rawTraits = localStorage.getItem('ajs_user_traits');
+        if (rawTraits) {
+          const traits = JSON.parse(rawTraits);
+          const uid = traits?.userId || traits?.id;
+          const tName = traits?.displayName || traits?.name || traits?.fullName || [traits?.firstName, traits?.lastName].filter(Boolean).join(' ').trim();
+          if (uid && !apiSession.verifiedUserId) {
+            apiSession.userId = String(uid);
+            apiSession.verifiedUserId = String(uid);
+            changed = true;
+          }
+          if (tName && !apiSession.verifiedUserName) {
+            apiSession.userName = tName;
+            apiSession.verifiedUserName = tName;
+            changed = true;
+          }
+        }
+        const ajsUidRaw = localStorage.getItem('ajs_user_id');
+        if (ajsUidRaw && !apiSession.verifiedUserId) {
+          const cleanUid = String(ajsUidRaw).replace(/^"|"$/g, '').trim();
+          if (cleanUid) {
+            apiSession.userId = cleanUid;
+            apiSession.verifiedUserId = cleanUid;
+            changed = true;
+          }
+        }
+      }
+    } catch (e) {}
+
+    const spaceMatch = window.location.pathname.match(/\/space\/(\d+)/);
+    if (spaceMatch && apiSession.spaceId !== spaceMatch[1]) {
+      apiSession.spaceId = spaceMatch[1];
+      changed = true;
+    }
+
+    if (changed && emitIfUpdated) {
+      persistSession();
+    }
+    return {
+      id: apiSession.verifiedUserId || apiSession.userId || '',
+      name: apiSession.verifiedUserName || apiSession.userName || '',
+      verified: Boolean(apiSession.verifiedUserId || apiSession.verifiedUserName),
+      spaceId: apiSession.spaceId || '384258'
+    };
+  }
+
+  setTimeout(() => refreshLoggedUserFromApp(true), 1500);
+  setTimeout(() => refreshLoggedUserFromApp(true), 4500);
+
+  function captureMineSnapshotFromInboxResponse(url, bodyStr, data) {
+    try {
+      if (!data || typeof data !== 'object' || isFlashApartadorActive) return;
+      const arr = Array.isArray(data?.data)
+        ? data.data
+        : (Array.isArray(data?.items)
+          ? data.items
+          : (Array.isArray(data?.data?.items) ? data.data.items : (Array.isArray(data) ? data : null)));
+      if (!arr || arr.length === 0) return;
+
+      const acct = refreshLoggedUserFromApp(false);
+      const myUid = String(acct.id || '').trim();
+      const myNorm = normActStr(acct.name || '');
+      const combinedReq = `${url || ''} ${bodyStr || ''}`.toLowerCase();
+      const isMineFiltered = Boolean(
+        (myUid && combinedReq.includes(myUid)) ||
+        combinedReq.includes('"mine"') ||
+        combinedReq.includes('inbox=mine') ||
+        combinedReq.includes('assignee=me') ||
+        combinedReq.includes('inboxid=-2') ||
+        combinedReq.includes('inbox_id=-2')
+      );
+
+      const contacts = [];
+      const seen = new Set();
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const contactObj = (item.contact && typeof item.contact === 'object') ? item.contact : item;
+        const cid = String(item.contactId ?? item.contact_id ?? contactObj.id ?? item.id ?? '').trim();
+        if (!cid || !/^\d+$/.test(cid) || seen.has(cid)) continue;
+        seen.add(cid);
+
+        const convObj = item.activeConversation || item.conversation || contactObj.activeConversation || contactObj.conversation || item;
+        const statusRaw = String(convObj?.status || contactObj?.status || item.conversationStatus || item.status || '').toLowerCase().trim();
+        const isClosed = statusRaw === 'closed' || statusRaw === 'done' || statusRaw === 'resolved' || Boolean(convObj?.isClosed || item.isClosed);
+        if (isClosed) continue;
+
+        const assigneeObj = (contactObj.assignee && typeof contactObj.assignee === 'object') ? contactObj.assignee : ((item.assignee && typeof item.assignee === 'object') ? item.assignee : null);
+        const aId = String(contactObj.assigneeUserId ?? contactObj.assigneeId ?? convObj?.assigneeUserId ?? item.assigneeUserId ?? item.assigneeId ?? assigneeObj?.id ?? '').trim();
+        const aName = actDisplayName(assigneeObj) || String(contactObj.assigneeName || item.assigneeName || '').trim();
+        const matchesMe = Boolean(
+          (myUid && aId && aId === myUid) ||
+          (!aId && myNorm && aName && normActStr(aName) === myNorm) ||
+          (!aId && !aName && isMineFiltered)
+        );
+        if (!matchesMe) continue;
+
+        const cname = actDisplayName(contactObj) || actDisplayName(item) || `Lead #${cid}`;
+        contacts.push({ contactId: cid, name: cname });
+      }
+
+      if (contacts.length > 0 || isMineFiltered) {
+        window.dispatchEvent(new CustomEvent('RADAR_ASSIGNED_SNAPSHOT_SYNC', {
+          detail: {
+            account: acct,
+            contacts,
+            isMineBatch: Boolean(isMineFiltered || contacts.length >= 15),
+            spaceId: acct.spaceId || '384258',
+            syncedAt: Date.now()
+          }
+        }));
+      }
+    } catch (e) {}
+  }
+
+  function rememberActContact(contactId, cObj, extra = {}) {
+    const cid = String(contactId || '').trim();
+    if (!cid) return null;
+    const prev = actContactCache.get(cid) || {};
+    const cName = actDisplayName(cObj) || String(extra.name || '').trim() || prev.name || '';
+    const assigneeObj = cObj?.assignee || null;
+    const hasExplicitAssignee = Boolean(
+      extra.assigneeId !== undefined ||
+      cObj?.assigneeUserId !== undefined ||
+      cObj?.assigneeId !== undefined ||
+      (assigneeObj && assigneeObj.id !== undefined)
+    );
+    const nextAssigneeId = extra.assigneeId !== undefined
+      ? (extra.assigneeId ? String(extra.assigneeId) : null)
+      : (hasExplicitAssignee ? (String(cObj?.assigneeUserId ?? cObj?.assigneeId ?? assigneeObj?.id ?? '').trim() || null) : prev.assigneeId || null);
+    const rawAssigneeName = extra.assigneeName !== undefined
+      ? String(extra.assigneeName || '').trim()
+      : (hasExplicitAssignee ? actDisplayName(assigneeObj) : prev.assigneeName || '');
+    const cachedAgent = nextAssigneeId ? actAgentCache.get(nextAssigneeId) : null;
+    const nextAssigneeName = rawAssigneeName || cachedAgent?.name || (hasExplicitAssignee ? '' : prev.assigneeName || '');
+    const nextIsBot = nextAssigneeId
+      ? Boolean(extra.assigneeIsBot ?? cachedAgent?.isBot ?? isActivityBotUser(nextAssigneeId, nextAssigneeName, assigneeObj))
+      : false;
+    const next = {
+      name: cName,
+      assigneeId: nextAssigneeId,
+      assigneeName: nextAssigneeName,
+      assigneeIsBot: nextIsBot,
+      lastHumanId: (nextAssigneeId && !nextIsBot) ? nextAssigneeId : (prev.lastHumanId || null),
+      lastHumanName: (nextAssigneeId && !nextIsBot) ? (nextAssigneeName || prev.lastHumanName || '') : (prev.lastHumanName || ''),
+      collaboratorIds: Array.isArray(cObj?.collaboratorUserIds)
+        ? cObj.collaboratorUserIds.map(x => String(x)).filter(Boolean)
+        : (Array.isArray(extra.collaboratorIds) ? extra.collaboratorIds : (prev.collaboratorIds || [])),
+      tags: Array.isArray(extra.tags) ? extra.tags : (Array.isArray(cObj?.tags) ? cObj.tags.map(t => String(typeof t === 'object' ? t.id : t)) : (prev.tags || [])),
+      updatedAt: Date.now()
+    };
+    actContactCache.delete(cid);
+    actContactCache.set(cid, next);
+    if (actContactCache.size > 1200) {
+      actContactCache.delete(actContactCache.keys().next().value);
+    }
+    return next;
+  }
+
+  function syncActMetadataFromApp(force = false) {
+    const now = Date.now();
+    if (!force && now - lastActMetaSyncAt < 25000) return;
+    lastActMetaSyncAt = now;
+    try {
+      const queries = window.$app?.$_queryClient?.getQueryCache()?.getAll() || [];
+      for (const q of queries) {
+        const keyStr = JSON.stringify(q.queryKey) || '';
+        const data = q.state && q.state.data;
+        if (Array.isArray(q.queryKey) && q.queryKey[1] === 'contacts' && q.queryKey[2] && data && typeof data === 'object') {
+          rememberActContact(q.queryKey[2], data);
+          continue;
+        }
+        if (!Array.isArray(data) || !data.length || typeof data[0] !== 'object') continue;
+        if (data[0]._contract || /agent|users/i.test(keyStr)) {
+          for (const u of data) {
+            if (!u || !u.id) continue;
+            const n = actDisplayName(u);
+            if (!n) continue;
+            const uid = String(u.id);
+            actAgentCache.set(uid, { id: uid, name: n, role: String(u.role || ''), isBot: isActivityBotUser(uid, n, u) });
+          }
+        } else if (/lifecycle/i.test(keyStr)) {
+          for (const l of data) {
+            if (l && l.id && l.name) actLifecycleCache.set(String(l.id), String(l.name));
+          }
+        } else if (/field/i.test(keyStr)) {
+          for (const f of data) {
+            if (f && f.id && f.name) actFieldCache.set(String(f.id), { name: String(f.name), type: String(f.type || '') });
+          }
+        } else if (/tag/i.test(keyStr)) {
+          for (const t of data) {
+            if (t && t.id && t.name) actTagCache.set(String(t.id), String(t.name));
+          }
+        }
+      }
+    } catch (e) {}
+
+    try {
+      const stores = window.$app?.$pinia?._s;
+      if (stores && typeof stores.forEach === 'function') {
+        stores.forEach((store, key) => {
+          if (key === 'tag' && store?.tagsMap) {
+            const tm = store.tagsMap?.value || store.tagsMap;
+            if (tm && typeof tm.forEach === 'function') {
+              tm.forEach((val, k) => { if (val && val.name) actTagCache.set(String(k), String(val.name)); });
+            }
+          }
+          const lcList = Array.isArray(store?.lifecycles?.value) ? store.lifecycles.value : Array.isArray(store?.lifecycles) ? store.lifecycles : [];
+          for (const l of lcList) {
+            if (l && l.id && l.name) actLifecycleCache.set(String(l.id), String(l.name));
+          }
+          const fldList = Array.isArray(store?.fields?.value) ? store.fields.value : Array.isArray(store?.fields) ? store.fields : [];
+          for (const f of fldList) {
+            if (f && f.id && f.name) actFieldCache.set(String(f.id), { name: String(f.name), type: String(f.type || '') });
+          }
+        });
+      }
+    } catch (e) {}
+  }
+
+  function resolveActUser(idVal, fallbackObj = null) {
+    const id = idVal !== null && idVal !== undefined && String(idVal).trim() ? String(idVal).trim() : null;
+    if (!id) return { id: null, name: '', isBot: false };
+    if (!actAgentCache.has(id)) syncActMetadataFromApp(false);
+    const cached = actAgentCache.get(id);
+    if (cached) return cached;
+    const name = actDisplayName(fallbackObj);
+    return { id, name, isBot: isActivityBotUser(id, name, fallbackObj) };
+  }
+
+  async function actApiGet(url, spaceId) {
+    try {
+      const fullUrl = new URL(url, window.location.origin).href;
+      const res = await originalFetch(fullUrl, {
+        method: 'GET',
+        headers: getFastApiHeaders(spaceId),
+        credentials: 'include'
+      });
+      if (!res || !res.ok) return null;
+      return await res.json();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function actApiPost(url, body, spaceId) {
+    try {
+      const fullUrl = new URL(url, window.location.origin).href;
+      const res = await originalFetch(fullUrl, {
+        method: 'POST',
+        headers: getFastApiHeaders(spaceId),
+        credentials: 'include',
+        body: JSON.stringify(body)
+      });
+      if (!res || !res.ok) return null;
+      return await res.json();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function fetchActMissingUsersIfNeeded(spaceId) {
+    const now = Date.now();
+    if (now - lastActUsersFetchAt < 60000) return;
+    lastActUsersFetchAt = now;
+    const res = await actApiGet('/workspace/users', spaceId);
+    const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+    for (const u of list) {
+      if (!u || !u.id) continue;
+      const n = actDisplayName(u);
+      if (n) {
+        const uid = String(u.id);
+        actAgentCache.set(uid, { id: uid, name: n, role: String(u.role || ''), isBot: isActivityBotUser(uid, n, u) });
+      }
+    }
+  }
+
+  async function resolveActTagNames(tagIds, spaceId) {
+    syncActMetadataFromApp(false);
+    const ids = (Array.isArray(tagIds) ? tagIds : [tagIds]).map(x => Number(x)).filter(n => Number.isFinite(n) && n > 0);
+    const missing = ids.filter(id => !actTagCache.has(String(id)));
+    if (missing.length > 0) {
+      let res = await actApiPost('/workspace/tags/fetch/bulk', missing, spaceId);
+      let list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+      if (!list.length) {
+        res = await actApiPost('/workspace/tags/fetch', missing, spaceId);
+        list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+      }
+      for (const t of list) {
+        if (t && t.id && t.name) actTagCache.set(String(t.id), String(t.name));
+      }
+    }
+    const out = {};
+    for (const id of ids) {
+      const k = String(id);
+      out[k] = actTagCache.get(k) || '';
+    }
+    return out;
+  }
+
+  async function fetchActCustomFieldsIfNeeded(spaceId) {
+    const now = Date.now();
+    if (now - lastActFieldsFetchAt < 120000) return;
+    lastActFieldsFetchAt = now;
+    const res = await actApiGet('/workspace/custom-field/', spaceId);
+    const list = Array.isArray(res?.data?.items)
+      ? res.data.items
+      : Array.isArray(res?.items)
+      ? res.items
+      : Array.isArray(res?.data)
+      ? res.data
+      : Array.isArray(res)
+      ? res
+      : [];
+    for (const f of list) {
+      if (f && f.id && f.name) {
+        actFieldCache.set(String(f.id), { name: String(f.name), type: String(f.type || '') });
+      }
+    }
+  }
+
+  async function fetchActContactDetails(contactId, spaceId) {
+    const cid = String(contactId || '').trim();
+    if (!cid) return null;
+    const cached = actContactCache.get(cid);
+    if (cached && cached.name && cached.assigneeId !== undefined && (Date.now() - (cached.updatedAt || 0) < 8000)) {
+      return cached;
+    }
+    const raw = await actApiGet(`/api/v2/contact/${encodeURIComponent(cid)}`, spaceId);
+    const c = raw?.contact || raw?.data || raw;
+    if (!c || typeof c !== 'object') return cached || null;
+    if (Array.isArray(c.tags)) {
+      for (const t of c.tags) {
+        if (t && typeof t === 'object' && t.id && t.name) actTagCache.set(String(t.id), String(t.name));
+      }
+    }
+    return rememberActContact(cid, c);
+  }
+
+  async function fetchActLatestChatActivities(contactId, spaceId) {
+    let res = await actApiPost('/chat-activity/activity', { contactId: Number(contactId), lastChatActivityId: null }, spaceId);
+    let list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+    if (!list.length) {
+      res = await actApiGet(`/api/v2/chat-activity/chat?contactId=${encodeURIComponent(contactId)}`, spaceId);
+      list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+    }
+    return list.slice(0, 10);
+  }
+
+  function normActStr(v) {
+    return String(v || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  }
+
+  function evMightInvolveAccount(ev, acct) {
+    const myId = String(acct?.id || '').trim();
+    const myNorm = normActStr(acct?.name || '');
+    const matchOne = (id, name) => {
+      if (myId && id && String(id) === myId) return true;
+      if (myNorm && name && normActStr(name) === myNorm) return true;
+      return false;
+    };
+    if (matchOne(ev.actorId, ev.actorNombre)) return true;
+    if (matchOne(ev.previoId, ev.previoNombre)) return true;
+    if (matchOne(ev.nuevoId, ev.nuevoNombre)) return true;
+    if (matchOne(ev.contactAssigneeId, ev.contactAssigneeNombre)) return true;
+    if (Array.isArray(ev.collaborators) && ev.collaborators.some(c => matchOne(c?.id, c?.name))) return true;
+    if (Array.isArray(ev.contactCollaborators) && myId && ev.contactCollaborators.map(String).includes(myId)) return true;
+    const cached = ev.contactId ? actContactCache.get(ev.contactId) : null;
+    if (cached && (matchOne(cached.assigneeId, cached.assigneeName) || matchOne(cached.lastHumanId, cached.lastHumanName))) return true;
+    return false;
+  }
+
+  async function enrichAndDispatchAccountActivity(ev, spaceId) {
+    try {
+      const acct = refreshLoggedUserFromApp(false);
+      if (!acct.id && !acct.name) return;
+
+      const et = String(ev.eventType || '');
+      const needsContactLookup = !ev.contactName || (!ev.contactAssigneeId && !ev.previoId && !ev.nuevoId && !ev.actorId);
+      const isAssignOrUnassign = /^on_user_(un)?assigned(_|$)/.test(et);
+      const mightInvolve = evMightInvolveAccount(ev, acct);
+
+      if (mightInvolve || (isAssignOrUnassign && !ev.contactName) || window.location.pathname.includes(`/inbox/${ev.contactId}`)) {
+        if ((ev.actorId && !ev.actorNombre) || (ev.previoId && !ev.previoNombre) || (ev.nuevoId && !ev.nuevoNombre)) {
+          await fetchActMissingUsersIfNeeded(spaceId);
+          if (ev.actorId && !ev.actorNombre) {
+            const u = resolveActUser(ev.actorId);
+            ev.actorNombre = u.name;
+            ev.actorIsBot = u.isBot;
+          }
+          if (ev.previoId && !ev.previoNombre) {
+            const u = resolveActUser(ev.previoId);
+            ev.previoNombre = u.name;
+            ev.previoIsBot = u.isBot;
+          }
+          if (ev.nuevoId && !ev.nuevoNombre) {
+            const u = resolveActUser(ev.nuevoId);
+            ev.nuevoNombre = u.name;
+            ev.nuevoIsBot = u.isBot;
+          }
+        }
+        if (needsContactLookup && ev.contactId && (mightInvolve || isAssignOrUnassign || window.location.pathname.includes(`/inbox/${ev.contactId}`))) {
+          const det = await fetchActContactDetails(ev.contactId, spaceId);
+          if (det) {
+            if (!ev.contactName && det.name) ev.contactName = det.name;
+            if (!ev.contactAssigneeId && det.assigneeId) {
+              ev.contactAssigneeId = det.assigneeId;
+              ev.contactAssigneeNombre = det.assigneeName;
+              ev.contactAssigneeIsBot = det.assigneeIsBot;
+            }
+          }
+        }
+        if (ev.tagId && !ev.tagName) {
+          const tagMap = await resolveActTagNames([ev.tagId], spaceId);
+          if (tagMap[ev.tagId]) ev.tagName = tagMap[ev.tagId];
+        }
+        if (ev.contactFieldId && !ev.fieldName) {
+          await fetchActCustomFieldsIfNeeded(spaceId);
+          const fMeta = actFieldCache.get(String(ev.contactFieldId));
+          if (fMeta?.name) ev.fieldName = fMeta.name;
+        }
+      }
+
+      window.dispatchEvent(new CustomEvent('RADAR_ACCOUNT_ACTIVITY_EVENT', {
+        detail: {
+          account: acct,
+          event: ev
+        }
+      }));
+    } catch (e) {}
+  }
+
+  function buildNormalizedActivityObject(activity, payloadRoot, spaceId) {
+    const p = activity.payload || {};
+    const c = payloadRoot?.contact || activity.contact || {};
+    const cid = String(activity.contactId || p.contactId || activity.conversationId || '').trim();
+    if (!cid) return null;
+
+    syncActMetadataFromApp(false);
+    const contactAssigneeId = String(c.assigneeUserId ?? c.assignee?.id ?? p.contactAssigneeUserId ?? '').trim() || null;
+    const contactAssignee = resolveActUser(contactAssigneeId, c.assignee);
+    const cachedContact = rememberActContact(cid, c, {
+      name: actDisplayName(c),
+      assigneeId: contactAssigneeId !== null ? contactAssigneeId : undefined,
+      assigneeName: contactAssigneeId ? contactAssignee.name : undefined,
+      assigneeIsBot: contactAssigneeId ? contactAssignee.isBot : undefined
+    });
+
+    const eventType = String(activity.eventType || (activity.activityType === 'comment' ? 'on_user_comment' : '')).trim();
+    const isUnassign = /^on_user_unassigned(_|$)/.test(eventType);
+
+    if (/^on_contact_lifecycle_created$/.test(eventType) || /^on_workflow_started$/.test(eventType)) {
+      actRecentNewEntry.set(cid, Date.now());
+      if (actRecentNewEntry.size > 400) actRecentNewEntry.delete(actRecentNewEntry.keys().next().value);
+    }
+    if (eventType === 'on_contact_tag_added' || eventType === 'on_contact_tag_deleted') {
+      actRecentTagActs.set(cid, Date.now());
+    }
+    if (eventType === 'on_contact_field_updated') {
+      actRecentFieldActs.set(cid, Date.now());
+    }
+
+    const actorId = p.userId !== undefined && p.userId !== null && String(p.userId).trim() ? String(p.userId).trim() : null;
+    const actor = resolveActUser(actorId);
+    const previoId = p.previousAssigneeUserId !== undefined && p.previousAssigneeUserId !== null && String(p.previousAssigneeUserId).trim() ? String(p.previousAssigneeUserId).trim() : null;
+    const previo = resolveActUser(previoId);
+    const nuevoId = isUnassign ? null : (p.assigneeUserId !== undefined && p.assigneeUserId !== null && String(p.assigneeUserId).trim() ? String(p.assigneeUserId).trim() : null);
+    const nuevo = resolveActUser(nuevoId);
+
+    const autoMatch = /_by_(.+)$/.exec(eventType);
+    const source = String(p.source || '').trim();
+    const auto = autoMatch ? autoMatch[1].replace(/_/g, ' ') : (source && source !== 'user' ? source : '');
+
+    const tagId = p.tagId !== undefined && p.tagId !== null ? String(p.tagId) : null;
+    const tagName = String(p.tagName || (tagId && actTagCache.get(tagId)) || '').trim();
+
+    const lifecycleId = p.lifecycleId !== undefined && p.lifecycleId !== null ? String(p.lifecycleId) : null;
+    const lifecycleName = (lifecycleId && actLifecycleCache.get(lifecycleId)) || '';
+    const prevLifecycleId = p.previousLifecycleId !== undefined && p.previousLifecycleId !== null ? String(p.previousLifecycleId) : null;
+    const prevLifecycleName = (prevLifecycleId && actLifecycleCache.get(prevLifecycleId)) || '';
+
+    const contactFieldId = p.contactFieldId !== undefined && p.contactFieldId !== null ? String(p.contactFieldId) : null;
+    const fieldMeta = contactFieldId ? actFieldCache.get(contactFieldId) : null;
+
+    const collaborators = Array.isArray(p.collaboratorUserIds)
+      ? p.collaboratorUserIds.map(colId => resolveActUser(String(colId)))
+      : [];
+
+    const commentRaw = activity.activityType === 'comment'
+      ? String(p.comment?.text || p.comment || p.text || activity.text || '').trim().slice(0, 260)
+      : '';
+
+    const tsRaw = activity.timestamp || activity.createdAt;
+    let tsMs = Date.now();
+    if (typeof tsRaw === 'number') tsMs = tsRaw < 1e12 ? tsRaw * 1000 : tsRaw;
+    else if (typeof tsRaw === 'string') tsMs = Date.parse(tsRaw) || Date.now();
+
+    return {
+      tipo: activity.type === 'call' ? 'llamada' : 'actividad',
+      actId: activity.id ? String(activity.id) : '',
+      contactId: cid,
+      spaceId: String(spaceId || apiSession.spaceId || '384258'),
+      activityType: String(activity.activityType || activity.type || ''),
+      eventType,
+      callEventType: String(activity.callEventType || p.callState || ''),
+      traffic: String(activity.traffic || ''),
+      contactName: cachedContact?.name || actDisplayName(c) || '',
+      contactAssigneeId: cachedContact?.assigneeId || contactAssignee.id,
+      contactAssigneeNombre: cachedContact?.assigneeName || contactAssignee.name,
+      contactAssigneeIsBot: Boolean(cachedContact ? cachedContact.assigneeIsBot : contactAssignee.isBot),
+      contactCollaborators: Array.isArray(c.collaboratorUserIds) ? c.collaboratorUserIds.map(String) : (cachedContact?.collaboratorIds || []),
+      actorId: actor.id,
+      actorNombre: actor.name || String(p.aiAgentName || '').trim(),
+      actorIsBot: actor.isBot || Boolean(p.aiAgentName),
+      aiAgentName: String(p.aiAgentName || '').trim(),
+      previoId: previo.id,
+      previoNombre: previo.name,
+      previoIsBot: previo.isBot,
+      nuevoId: nuevo.id,
+      nuevoNombre: nuevo.name,
+      nuevoIsBot: nuevo.isBot,
+      collaborators,
+      source,
+      workflowName: String(p.workflowName || '').trim(),
+      auto,
+      tagId,
+      tagName,
+      lifecycleId,
+      lifecycleName,
+      prevLifecycleId,
+      prevLifecycleName,
+      contactFieldId,
+      fieldName: fieldMeta?.name || String(p.contactFieldName || '').trim(),
+      fieldValue: p.value !== undefined ? String(p.value) : '',
+      category: String(p.category || '').trim(),
+      summary: String(p.summary || '').trim(),
+      snoozedTill: p.snoozedTill || null,
+      commentText: commentRaw,
+      isFlashActiveNow: Boolean(isFlashApartadorActive),
+      ts: tsMs
+    };
+  }
+
+  function scheduleActWsFieldOrTagCheck(payload, spaceId) {
+    if (!payload || !payload.contactId || isFlashApartadorActive) return;
+    const cid = String(payload.contactId).trim();
+    const isTag = payload.type === 'contact_tag';
+    const newEntryAt = actRecentNewEntry.get(cid) || 0;
+    if (newEntryAt && Date.now() - newEntryAt < 15000) return;
+
+    setTimeout(async () => {
+      try {
+        if (isFlashApartadorActive) return;
+        const now = Date.now();
+        if (isTag) {
+          const recAt = actRecentTagActs.get(cid) || 0;
+          if (now - recAt < 5000) return;
+        } else {
+          const recAt = actRecentFieldActs.get(cid) || 0;
+          if (now - recAt < 5000) return;
+        }
+
+        const acct = refreshLoggedUserFromApp(false);
+        const myUid = String(acct.id || '');
+        const cached = actContactCache.get(cid);
+        const isOpenHere = window.location.pathname.includes(`/inbox/${cid}`);
+
+        if (!isOpenHere) {
+          if (cached && cached.assigneeId && myUid && cached.assigneeId !== myUid && !cached.assigneeIsBot) return;
+          if (!cached && teammateAssignedContactsMap.has(cid)) return;
+          if (!cached && !isTag) return;
+        }
+
+        const lastLookup = actWsLookupTimes.get(cid) || 0;
+        if (now - lastLookup < 6000) return;
+        actWsLookupTimes.set(cid, now);
+
+        const acts = await fetchActLatestChatActivities(cid, spaceId);
+        const matched = (acts || []).filter(a => {
+          if (a.id && actRecentTagActIds.has(String(a.id))) return false;
+          const ts = Number(a.timestamp) < 1e12 ? Number(a.timestamp) * 1000 : Number(a.timestamp);
+          if (Math.abs(now - ts) > 20000) return false;
+          if (isTag) return /^on_contact_tag_(added|deleted)$/.test(a.eventType || '');
+          return a.eventType === 'on_contact_field_updated';
+        });
+        if (!matched.length) return;
+
+        const details = await fetchActContactDetails(cid, spaceId);
+        for (const m of matched.slice(0, 3)) {
+          if (m.id) {
+            actRecentTagActIds.add(String(m.id));
+            if (actRecentTagActIds.size > 400) actRecentTagActIds.delete(actRecentTagActIds.values().next().value);
+          }
+          const synthActivity = {
+            ...m,
+            contactId: cid,
+            contact: details ? { firstName: details.name, assigneeUserId: details.assigneeId, assignee: { id: details.assigneeId, name: details.assigneeName } } : undefined
+          };
+          const normEv = buildNormalizedActivityObject(synthActivity, { contact: synthActivity.contact }, spaceId);
+          if (normEv) {
+            await enrichAndDispatchAccountActivity(normEv, spaceId);
+          }
+        }
+      } catch (e) {}
+    }, 1450);
+  }
+
+  let _actAuditInFlight = false;
+  window.addEventListener('RADAR_AUDIT_MISSING_CONTACTS', async (e) => {
+    if (_actAuditInFlight || isFlashApartadorActive) return;
+    const ids = Array.isArray(e?.detail?.contactIds) ? e.detail.contactIds.slice(0, 12) : [];
+    const targetSpace = String(e?.detail?.spaceId || apiSession.spaceId || '384258');
+    if (ids.length === 0) return;
+    _actAuditInFlight = true;
+    try {
+      const acct = refreshLoggedUserFromApp(false);
+      for (const rawId of ids) {
+        if (isFlashApartadorActive) break;
+        const cid = String(rawId || '').trim();
+        if (!cid) continue;
+        const acts = await fetchActLatestChatActivities(cid, targetSpace);
+        const targetAct = (acts || []).find(a =>
+          a && a.type !== 'message' && /^on_(user_(?:un)?assigned|conversation_closed|contact_marked_done)(_|$)/.test(a.eventType || '')
+        );
+        if (!targetAct) continue;
+        const det = await fetchActContactDetails(cid, targetSpace);
+        const synthActivity = {
+          ...targetAct,
+          contactId: cid,
+          contact: det ? { firstName: det.name, assigneeUserId: det.assigneeId, assignee: { id: det.assigneeId, name: det.assigneeName } } : undefined
+        };
+        const normEv = buildNormalizedActivityObject(synthActivity, { contact: synthActivity.contact }, targetSpace);
+        if (normEv) {
+          normEv.contactName = normEv.contactName || det?.name || '';
+          await enrichAndDispatchAccountActivity(normEv, targetSpace);
+        }
+        await new Promise(r => setTimeout(r, 240));
+      }
+      if (!acct.id && !acct.name) refreshLoggedUserFromApp(true);
+    } catch (err) {} finally {
+      _actAuditInFlight = false;
+    }
+  });
+
   function handleIncomingSocketFrame(rawData) {
     // 🥇 MEJORA #3: Pre-filtro ultra-rápido en C++ (0.001ms) antes de JSON.parse
     // Descarta heartbeats ("2", "3", "pong"), eventos de presencia o recibos de lectura sin gastar CPU
-    if (!rawData || typeof rawData !== 'string' || rawData.length < 20 || !rawData.includes('OnChatActivity')) return;
+    if (!rawData || typeof rawData !== 'string' || rawData.length < 20 || (!rawData.includes('OnChatActivity') && !rawData.includes('OnContactFieldUpdated'))) return;
     try {
       const parsed = JSON.parse(rawData);
       // Estructura de paquete Respond.io:
       // { channel: "events.384258", name: "PlatformEvent", data: { type: "OnChatActivity", module: "messages", payload: { chatActivity: ... } } }
       const eventData = parsed.data || parsed;
+      const frameSpace = ((/events\.(\d+)$/.exec(parsed.channel || '') || [])[1]) || apiSession.spaceId || '384258';
+
+      if (eventData?.type === 'OnContactFieldUpdated' || parsed.type === 'OnContactFieldUpdated') {
+        if (eventData?.module === 'testAiAgent') return;
+        const fp = eventData?.payload || parsed.payload || {};
+        scheduleActWsFieldOrTagCheck(fp, frameSpace);
+        return;
+      }
+
       if (eventData?.type === 'OnChatActivity' || parsed.type === 'OnChatActivity') {
         const activity = eventData.payload?.chatActivity || eventData.chatActivity || parsed.payload?.chatActivity;
         if (!activity) return;
+
+        if (activity.type === 'message') {
+          const mCid = String(activity.contactId || activity.payload?.contactId || activity.conversationId || '').trim();
+          const mContact = eventData.payload?.contact || activity.contact;
+          if (mCid && mContact) {
+            rememberActContact(mCid, mContact);
+          }
+        } else {
+          const normEv = buildNormalizedActivityObject(activity, eventData.payload || parsed.payload, frameSpace);
+          if (normEv) {
+            enrichAndDispatchAccountActivity(normEv, frameSpace);
+          }
+        }
 
         // 🛡️ CACHÉ PRE-MENSAJE EN RAM (0ms) + GUARDIÁN ANTI-WORKFLOW 0ms POR SOCKET:
         const anyContactId = String(activity.contactId || activity.payload?.contactId || activity.conversationId || '');
@@ -2420,6 +3202,7 @@
 
   // Responder a peticiones del estado de la sesión
   window.addEventListener('RADAR_REQUEST_API_SESSION', () => {
+    refreshLoggedUserFromApp(false);
     window.dispatchEvent(new CustomEvent('RADAR_API_SESSION_UPDATED', { detail: { ...apiSession } }));
   });
 

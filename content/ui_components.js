@@ -180,6 +180,7 @@ function updateWidgetUI() {
 
   if (isWidgetHidden) {
     widget.style.display = 'none';
+    if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
     return;
   } else {
     widget.style.display = 'flex';
@@ -187,6 +188,7 @@ function updateWidgetUI() {
 
   const { spaceId, conversationId } = parseCurrentUrl();
   const count = Object.keys(watchedLeads).length;
+  if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
 
   // Integración nativa en la barra superior del chat activo (siempre en div.dls:flex externo, antes de Cerrar / •••)
   const headerActionBar = document.querySelector('div.dls\\:flex.dls\\:items-center.dls\\:justify-end:has([data-pw="btn-more-actions"], [data-pendo="messages-close-conv"], [data-pendo="messages-assignment"])')
@@ -427,12 +429,16 @@ function updateWidgetUI() {
   const advisorLabel = typeof getRadarDisplayAdvisorName === 'function' ? getRadarDisplayAdvisorName() : 'Mío';
   let pillClass = 'watched';
   let pillIcon = window.RadarIcons?.render('star', 12, 'chip-icon-svg') || '';
-  let ownerPrefix = `★ ${advisorLabel} · ${currentPlan} · `;
+  let chipDisplayText = currentPlan;
 
   if (isSold) {
     pillClass += ' is-sold';
     pillIcon = window.RadarIcons?.render('crown', 12, 'chip-icon-svg icon-sold') || '';
-    ownerPrefix = `👑 Venta · ${currentPlan} · `;
+    chipDisplayText = currentPlan;
+  } else if (owner && owner !== 'mine') {
+    pillClass += ' team-other';
+    pillIcon = window.RadarIcons?.render('user', 12, 'chip-icon-svg') || '';
+    chipDisplayText = owner === 'pending' ? 'Pendiente' : owner;
   }
 
   const iconStar = window.RadarIcons?.render('star', 12) || '';
@@ -458,9 +464,9 @@ function updateWidgetUI() {
 
   widget.innerHTML = `
     <div class="radar-inpage-pill ${pillClass}">
-      <button class="radar-lead-chip-btn" id="radar-watched-chip-btn" title="Lead vigilado: ${escapeHtml(contactName)}. Clic para abrir menú">
+      <button class="radar-lead-chip-btn" id="radar-watched-chip-btn" title="Lead vigilado: ${escapeHtml(contactName)} (${escapeHtml(currentPlan)}${processStage ? ` · ${escapeHtml(processStage)}` : ''}). Clic para abrir menú">
         <span class="chip-icon">${pillIcon}</span>
-        <span class="chip-name">${ownerPrefix}${escapeHtml(truncate(contactName, 13))}</span>
+        <span class="chip-name">${escapeHtml(chipDisplayText)}</span>
       </button>
       ${lead.muted ? `
         <span class="radar-pill-muted-indicator" title="Notificaciones de este lead silenciadas">${iconBellOff}</span>
@@ -1535,6 +1541,314 @@ function showDomScanModal(report) {
       }, 2000);
     }).catch(err => {
       alert('Error al copiar JSON: ' + err.message);
+    });
+  });
+}
+
+// =========================================================================
+// UI EN RESPOND.IO: ICONO EN BARRA LATERAL DERECHA Y PANEL DE ACCIONES
+// =========================================================================
+
+let isActivityPopoverOpen = false;
+let activityLogFilter = 'all'; // 'all' | 'taken' | 'mine'
+let _lastActivityPopoverRenderSig = '';
+let _actVpsSyncSpinning = false;
+
+if (typeof window !== 'undefined' && !window.__radarActivityUiListenersAttached) {
+  window.__radarActivityUiListenersAttached = true;
+  document.addEventListener('click', (e) => {
+    if (isActivityPopoverOpen && !e.target.closest('#radar-activity-pill') && !e.target.closest('#radar-activity-popover')) {
+      isActivityPopoverOpen = false;
+      const apop = document.getElementById('radar-activity-popover');
+      if (apop) apop.classList.remove('open');
+      document.getElementById('radar-activity-pill')?.classList.remove('is-open');
+    }
+  });
+}
+
+function formatActivityClockLabel(tsMs) {
+  const num = Number(tsMs) || Date.now();
+  const d = new Date(num);
+  const now = new Date();
+  const todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const yestMid = todayMid - 86400000;
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  if (num >= todayMid) return `${hh}:${mm}:${ss}`;
+  if (num >= yestMid) return `Ayer ${hh}:${mm}`;
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  return `${dd}/${mo} ${hh}:${mm}`;
+}
+
+function findRespondRightSidebarRail() {
+  const tabEl = document.querySelector('[data-pw="tab-activities"], [data-pendo="messages-activities-tab"]')
+             || document.querySelector('[data-pw="tab-details"], [data-pendo="messages-contact-details-tab"]')
+             || document.querySelector('[data-pw="tab-files"], [data-pendo="inbox-files-tab"]')
+             || document.querySelector('[data-pw="tab-calls"]');
+  return tabEl ? tabEl.parentElement : null;
+}
+
+const RADAR_ACT_LOG_ICON_SVG = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><line x1="8" y1="8" x2="16" y2="8"/><line x1="8" y1="12" x2="16" y2="12"/><line x1="8" y1="16" x2="13" y2="16"/></svg>';
+
+function updateActivityLogPillUI() {
+  let pill = document.getElementById('radar-activity-pill');
+  if (!pill) {
+    pill = document.createElement('button');
+    pill.type = 'button';
+    pill.id = 'radar-activity-pill';
+    pill.title = 'Registro de acciones recientes';
+    pill.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      isActivityPopoverOpen = !isActivityPopoverOpen;
+      updateActivityLogPillUI();
+      renderActivityLogPopoverUI(true);
+    });
+  }
+
+  const rightRail = findRespondRightSidebarRail();
+  if (rightRail) {
+    pill.classList.remove('floating-fallback');
+    if (pill.parentNode !== rightRail || pill !== rightRail.lastElementChild) {
+      rightRail.appendChild(pill);
+    }
+  } else {
+    pill.classList.add('floating-fallback');
+    if (pill.parentNode !== document.body) {
+      document.body.appendChild(pill);
+    }
+  }
+
+  const items = typeof getActiveAccountLogs === 'function' ? getActiveAccountLogs() : [];
+  let unreadCount = 0;
+  let takenUnreadCount = 0;
+  for (const item of items) {
+    if (!item) continue;
+    if (item.unread !== false) {
+      unreadCount++;
+      if (item.category === 'taken') takenUnreadCount++;
+    }
+  }
+
+  const acct = typeof resolveCurrentActivityAccount === 'function' ? resolveCurrentActivityAccount() : null;
+  const acctTitle = acct?.name ? ` · ${acct.name}` : '';
+  const nextTitle = unreadCount > 0
+    ? `Historial de acciones${acctTitle} (${unreadCount} sin ver)`
+    : `Historial de acciones${acctTitle}${items.length > 0 ? ` (${items.length})` : ''}`;
+  if (pill.title !== nextTitle) pill.title = nextTitle;
+
+  pill.classList.toggle('is-open', Boolean(isActivityPopoverOpen));
+  pill.classList.toggle('has-taken', takenUnreadCount > 0);
+  pill.classList.toggle('has-unread', takenUnreadCount === 0 && unreadCount > 0);
+
+  const badgeText = unreadCount > 0 ? (unreadCount > 99 ? '99+' : String(unreadCount)) : '';
+  const nextSig = `${takenUnreadCount > 0 ? 't' : (unreadCount > 0 ? 'u' : 'n')}:${badgeText}`;
+  if (pill.dataset.iconSig !== nextSig) {
+    pill.dataset.iconSig = nextSig;
+    pill.innerHTML = badgeText
+      ? `${RADAR_ACT_LOG_ICON_SVG}<span class="radar-act-pill-badge">${badgeText}</span>`
+      : RADAR_ACT_LOG_ICON_SVG;
+  }
+
+  if (isActivityPopoverOpen) {
+    renderActivityLogPopoverUI(false);
+  }
+}
+
+function renderActivityLogPopoverUI(forceRender = true) {
+  let pop = document.getElementById('radar-activity-popover');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'radar-activity-popover';
+    document.body.appendChild(pop);
+  }
+
+  if (!isActivityPopoverOpen) {
+    pop.classList.remove('open');
+    document.getElementById('radar-activity-pill')?.classList.remove('is-open');
+    return;
+  }
+
+  const pill = document.getElementById('radar-activity-pill');
+  if (pill) {
+    const rect = pill.getBoundingClientRect();
+    const popW = 374;
+    const estH = Math.min(440, window.innerHeight - 24);
+    const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.left - popW - 10));
+    const top = Math.min(window.innerHeight - estH - 10, Math.max(10, rect.top - 10));
+    pop.style.top = `${top}px`;
+    pop.style.left = `${left}px`;
+  }
+
+  const acct = typeof resolveCurrentActivityAccount === 'function'
+    ? resolveCurrentActivityAccount()
+    : { name: '', id: '' };
+  const acctLabel = acct.name || (acct.id ? `Cuenta #${acct.id}` : 'Cuenta activa');
+  const allItems = typeof getActiveAccountLogs === 'function' ? getActiveAccountLogs() : [];
+
+  const takenCount = allItems.filter(i => i?.category === 'taken').length;
+  const mineCount = allItems.filter(i => i?.category === 'mine').length;
+  const unreadCount = allItems.filter(i => i?.unread !== false).length;
+
+  const filtered = allItems.filter(item => {
+    if (!item) return false;
+    if (activityLogFilter === 'taken') return item.category === 'taken';
+    if (activityLogFilter === 'mine') return item.category === 'mine';
+    return true;
+  });
+
+  const vpsInfo = typeof radarVpsSyncState === 'object' && radarVpsSyncState ? radarVpsSyncState : {};
+  const vpsSig = `${vpsInfo.status || 'unknown'}:${vpsInfo.wsConnected ? 1 : 0}:${vpsInfo.lastSyncAt || 0}:${_actVpsSyncSpinning ? 1 : 0}`;
+  const sig = `${acctLabel}|${activityLogFilter}|${unreadCount}|${vpsSig}|${filtered.slice(0, 25).map(i => `${i.id}:${i.unread !== false ? 1 : 0}`).join(',')}`;
+  if (!forceRender && sig === _lastActivityPopoverRenderSig && pop.classList.contains('open')) {
+    return;
+  }
+  _lastActivityPopoverRenderSig = sig;
+
+  const vpsStatus = vpsInfo.status || 'unknown';
+  let vpsDotClass = 'offline';
+  let vpsStatusLabel = '⚪ VPS offline · Respaldo local + Snapshot';
+  if (vpsStatus === 'online') {
+    vpsDotClass = 'online';
+    const agoMin = vpsInfo.lastSyncAt ? Math.max(0, Math.floor((Date.now() - Number(vpsInfo.lastSyncAt)) / 60000)) : 0;
+    vpsStatusLabel = `🟢 VPS 24/7 activo · Sync ${agoMin === 0 ? 'ahora' : `hace ${agoMin}m`}`;
+  } else if (vpsStatus === 'degraded') {
+    vpsDotClass = 'degraded';
+    vpsStatusLabel = '🟡 VPS sin sesión Respond · Respaldo local';
+  } else if (_actVpsSyncSpinning) {
+    vpsDotClass = 'degraded';
+    vpsStatusLabel = '⏳ Sincronizando historial con VPS...';
+  }
+
+  const rowsHtml = filtered.length === 0
+    ? `<div class="radar-act-empty">Sin acciones registradas en esta vista aún.<br><span>Las asignaciones, cierres, etiquetas y transferencias de <b>${escapeHtml(acctLabel)}</b> aparecerán aquí en vivo.</span></div>`
+    : filtered.map(item => {
+        const isUnread = item.unread !== false;
+        const catClass = item.category === 'taken' ? 'is-taken' : (item.category === 'received' ? 'is-received' : '');
+        const badgeClass = item.category === 'taken' ? 'badge-taken' : (item.category === 'received' ? 'badge-received' : 'badge-default');
+        const clockText = formatActivityClockLabel(item.ts);
+        return `
+          <div class="radar-act-item ${catClass} ${isUnread ? 'is-unread' : ''}" data-act-id="${escapeHtml(item.id)}">
+            <div class="radar-act-item-top">
+              <div class="radar-act-lead-wrap">
+                <span class="radar-act-emoji">${escapeHtml(item.emoji || '⚡')}</span>
+                <span class="radar-act-lead-name" title="${escapeHtml(item.contactName)}">${escapeHtml(item.contactName || `Lead #${item.contactId}`)}</span>
+              </div>
+              <div class="radar-act-meta-right">
+                ${item.badge ? `<span class="radar-act-badge ${badgeClass}">${escapeHtml(item.badge)}</span>` : ''}
+                <span class="radar-act-time" title="${escapeHtml(new Date(Number(item.ts) || Date.now()).toLocaleString())}">${escapeHtml(clockText)}</span>
+              </div>
+            </div>
+            <div class="radar-act-title">${escapeHtml(item.title || '')}</div>
+            <div class="radar-act-bottom">
+              <span class="radar-act-detail" title="${escapeHtml(item.detail || '')}">${escapeHtml(item.detail || '')}</span>
+              <div class="radar-act-btns">
+                <button type="button" class="radar-act-btn open-chat" data-action="open" data-act-id="${escapeHtml(item.id)}" data-cid="${escapeHtml(item.contactId)}" data-sid="${escapeHtml(item.spaceId || '384258')}">Abrir</button>
+                <button type="button" class="radar-act-btn" data-action="remove" data-act-id="${escapeHtml(item.id)}" title="Eliminar">✕</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+  pop.innerHTML = `
+    <div class="radar-act-pop-head">
+      <div class="radar-act-head-title">
+        <span>📋 Acciones</span>
+        <span class="radar-act-account-chip" title="Cuenta activa detectada">${escapeHtml(acctLabel)}</span>
+      </div>
+      <div class="radar-act-head-actions">
+        ${unreadCount > 0 ? `<button type="button" class="radar-act-btn" id="radar-act-mark-read" title="Marcar todas como vistas">✓ Visto</button>` : ''}
+        ${allItems.length > 0 ? `<button type="button" class="radar-act-btn" id="radar-act-clear" title="Limpiar lista actual">Limpiar</button>` : ''}
+        <button type="button" class="radar-act-btn" id="radar-act-pop-close">✕</button>
+      </div>
+    </div>
+    <div class="radar-act-vps-bar ${vpsDotClass}">
+      <span class="radar-act-vps-text" title="Estado de respaldo 24/7 cuando tu PC está apagada">${escapeHtml(vpsStatusLabel)}</span>
+      <button type="button" class="radar-act-btn" id="radar-act-sync-vps" title="Sincronizar ahora con VPS">${_actVpsSyncSpinning ? '...' : '↻ Sync'}</button>
+    </div>
+    <div class="radar-act-tabs">
+      <button type="button" class="radar-act-tab ${activityLogFilter === 'all' ? 'active' : ''}" data-filter="all">Todas (${allItems.length})</button>
+      <button type="button" class="radar-act-tab ${activityLogFilter === 'taken' ? 'active' : ''} ${takenCount > 0 ? 'has-alert' : ''}" data-filter="taken">Me quitaron (${takenCount})</button>
+      <button type="button" class="radar-act-tab ${activityLogFilter === 'mine' ? 'active' : ''}" data-filter="mine">Mías (${mineCount})</button>
+    </div>
+    <div class="radar-act-list">${rowsHtml}</div>
+  `;
+
+  pop.classList.add('open');
+
+  pop.querySelector('#radar-act-pop-close')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    isActivityPopoverOpen = false;
+    pop.classList.remove('open');
+    document.getElementById('radar-activity-pill')?.classList.remove('is-open');
+  });
+
+  pop.querySelector('#radar-act-mark-read')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (typeof markAllAccountActivitiesRead === 'function') markAllAccountActivitiesRead();
+    renderActivityLogPopoverUI(true);
+  });
+
+  pop.querySelector('#radar-act-clear')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (typeof clearAccountActivities === 'function') clearAccountActivities(activityLogFilter);
+    renderActivityLogPopoverUI(true);
+  });
+
+  pop.querySelector('#radar-act-sync-vps')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (_actVpsSyncSpinning) return;
+    _actVpsSyncSpinning = true;
+    renderActivityLogPopoverUI(true);
+    if (typeof triggerVpsActivitySync === 'function') {
+      triggerVpsActivitySync(true).finally(() => {
+        _actVpsSyncSpinning = false;
+        renderActivityLogPopoverUI(true);
+      });
+    } else {
+      _actVpsSyncSpinning = false;
+      renderActivityLogPopoverUI(true);
+    }
+  });
+
+  pop.querySelectorAll('.radar-act-tab[data-filter]').forEach(tabBtn => {
+    tabBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      activityLogFilter = tabBtn.getAttribute('data-filter') || 'all';
+      renderActivityLogPopoverUI(true);
+    });
+  });
+
+  pop.querySelectorAll('.radar-act-btn[data-action]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const action = btn.getAttribute('data-action');
+      const actId = btn.getAttribute('data-act-id');
+      if (action === 'open') {
+        const cid = btn.getAttribute('data-cid');
+        const sid = btn.getAttribute('data-sid') || parseCurrentUrl().spaceId || '384258';
+        if (actId && typeof markAccountActivityRead === 'function') markAccountActivityRead(actId);
+        isActivityPopoverOpen = false;
+        pop.classList.remove('open');
+        document.getElementById('radar-activity-pill')?.classList.remove('is-open');
+        if (!cid) return;
+        const targetPath = `/space/${sid}/inbox/${cid}`;
+        if (window.location.pathname !== targetPath) {
+          if (typeof performSmoothNavigation === 'function') {
+            performSmoothNavigation(cid, targetPath);
+          } else {
+            const link = document.querySelector(`a[href*="/inbox/${cid}"]`);
+            if (link) link.click();
+            else window.location.href = targetPath;
+          }
+        }
+      } else if (action === 'remove' && actId) {
+        if (typeof removeAccountActivityEntry === 'function') removeAccountActivityEntry(actId);
+        renderActivityLogPopoverUI(true);
+      }
     });
   });
 }

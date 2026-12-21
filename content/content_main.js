@@ -26,7 +26,12 @@ const observer = new MutationObserver((mutations) => {
   for (const m of mutations) {
     const target = m.target;
     if (target) {
-      if (target.id === 'respond-radar-widget' || target.closest?.('#respond-radar-widget')) continue;
+      if (
+        target.id === 'respond-radar-widget' ||
+        target.id === 'radar-activity-pill' ||
+        target.id === 'radar-activity-popover' ||
+        target.closest?.('#respond-radar-widget, #radar-activity-pill, #radar-activity-popover')
+      ) continue;
       if (target.classList?.contains('radar-chat-badge') || target.classList?.contains('radar-has-badge')) continue;
     }
     shouldScan = true;
@@ -164,6 +169,27 @@ chrome.storage.onChanged.addListener((changes, area) => {
       }
       if (typeof updateWidgetUI === 'function') updateWidgetUI();
     }
+    if (changes.radarActivityLogsByAccount !== undefined) {
+      const nextLogs = changes.radarActivityLogsByAccount.newValue;
+      radarActivityLogsByAccount = (nextLogs && typeof nextLogs === 'object' && !Array.isArray(nextLogs))
+        ? nextLogs
+        : {};
+      if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+    }
+    if (changes.radarActiveAccountKey !== undefined) {
+      radarActiveAccountKey = changes.radarActiveAccountKey.newValue || null;
+      if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+    }
+    if (changes.radarBadgeMetric !== undefined) {
+      radarBadgeMetric = changes.radarBadgeMetric.newValue === 'actions' ? 'actions' : 'leads';
+    }
+    if (changes.radarActivitySyncMetaByAccount !== undefined && changes.radarActivitySyncMetaByAccount.newValue) {
+      radarActivitySyncMetaByAccount = changes.radarActivitySyncMetaByAccount.newValue;
+    }
+    if (changes.radarVpsSyncState !== undefined && changes.radarVpsSyncState.newValue) {
+      radarVpsSyncState = { ...radarVpsSyncState, ...changes.radarVpsSyncState.newValue };
+      if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+    }
   }
 });
 
@@ -210,6 +236,7 @@ const pollInterval = setInterval(() => {
     if (typeof updateChatNavAnchorFromCurrent === 'function') updateChatNavAnchorFromCurrent();
   }
   requestScan();
+  if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
 }, 1200);
 
 setInterval(() => {
@@ -218,4 +245,16 @@ setInterval(() => {
   }
 }, 3.5 * 60 * 1000);
 
-loadStoredData();
+setInterval(() => {
+  if (isExtensionValid() && !document.hidden && !window.__radarFlashActive && typeof triggerVpsActivitySync === 'function') {
+    triggerVpsActivitySync(false);
+  }
+}, 60 * 1000);
+
+loadStoredData().then(() => {
+  setTimeout(() => {
+    if (isExtensionValid() && typeof triggerVpsActivitySync === 'function') {
+      triggerVpsActivitySync(true);
+    }
+  }, 2200);
+});

@@ -4,7 +4,49 @@ const notificationToChatMap = new Map();
 
 async function updateBadge() {
   try {
-    const data = await chrome.storage.local.get(['watchedLeads']);
+    const data = await chrome.storage.local.get([
+      'watchedLeads',
+      'radarBadgeMetric',
+      'radarActivityLogsByAccount',
+      'radarActiveAccountKey'
+    ]);
+    const metric = data.radarBadgeMetric === 'actions' ? 'actions' : 'leads';
+
+    if (metric === 'actions') {
+      const byAcct = (data.radarActivityLogsByAccount && typeof data.radarActivityLogsByAccount === 'object')
+        ? data.radarActivityLogsByAccount
+        : {};
+      let acctKey = data.radarActiveAccountKey?.key || '';
+      if (!acctKey || !Array.isArray(byAcct[acctKey])) {
+        const keys = Object.keys(byAcct).filter(k => Array.isArray(byAcct[k]));
+        if (keys.length === 1) acctKey = keys[0];
+        else if (!acctKey) acctKey = 'uid_76248775';
+      }
+      const logs = Array.isArray(byAcct[acctKey]) ? byAcct[acctKey] : [];
+      let unreadCount = 0;
+      let takenUnreadCount = 0;
+      for (const item of logs) {
+        if (!item) continue;
+        if (item.unread !== false) {
+          unreadCount++;
+          if (item.category === 'taken') takenUnreadCount++;
+        }
+      }
+
+      if (unreadCount > 0) {
+        await chrome.action.setBadgeText({ text: unreadCount > 99 ? '99+' : String(unreadCount) });
+        await chrome.action.setBadgeBackgroundColor({
+          color: takenUnreadCount > 0 ? '#EF4444' : '#F59E0B'
+        });
+      } else if (logs.length > 0) {
+        await chrome.action.setBadgeText({ text: logs.length > 99 ? '99+' : String(logs.length) });
+        await chrome.action.setBadgeBackgroundColor({ color: '#0EA5E9' });
+      } else {
+        await chrome.action.setBadgeText({ text: '' });
+      }
+      return;
+    }
+
     const leads = data.watchedLeads || {};
     let totalUnread = 0;
     let myActiveCount = 0;
@@ -57,6 +99,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     proxyFirebaseRequest(request.payload || {})
       .then(result => sendResponse(result))
       .catch(err => sendResponse({ ok: false, status: 0, data: null, etag: null, serverNowMs: Date.now(), error: err?.message || 'Proxy error' }));
+    return true;
+  }
+
+  if (request.type === 'RADAR_SYNC_VPS_HISTORY') {
+    syncVpsActivityHistory(request.payload || {})
+      .then(result => sendResponse(result))
+      .catch(err => sendResponse({ ok: false, status: 'offline', error: err?.message || 'Sync error' }));
     return true;
   }
 
@@ -166,12 +215,198 @@ async function navigateToChat({ url, conversationId, tabId, focusOnly }) {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.watchedLeads) {
+  if (
+    area === 'local' &&
+    (changes.watchedLeads || changes.radarBadgeMetric || changes.radarActivityLogsByAccount || changes.radarActiveAccountKey)
+  ) {
     updateBadge();
   }
 });
 
 updateBadge();
+
+// =========================================================================
+// Sincronización VPS 24/7 (Firebase Hub) con manejo Online / Offline + Backoff
+// =========================================================================
+let _vpsSyncInFlight = null;
+let _vpsSyncConsecutiveFails = 0;
+let _vpsNextAllowedSyncAt = 0;
+
+function mergeEntriesIntoAccountLogs(existingLogs, vpsEntries, syncMeta = {}) {
+  const clearedBeforeTs = Number(syncMeta.clearedBeforeTs) || 0;
+  const dismissedSet = new Set(Array.isArray(syncMeta.dismissedIds) ? syncMeta.dismissedIds.map(String) : []);
+  const wasInitialized = Boolean(syncMeta.initialized);
+  const now = Date.now();
+  const baseList = Array.isArray(existingLogs) ? [...existingLogs] : [];
+  let addedCount = 0;
+
+  const isDuplicate = (cand, existing) => {
+    if (!existing) return false;
+    if (cand.actId && existing.actId && String(cand.actId) === String(existing.actId)) return true;
+    if (cand.id && existing.id && String(cand.id) === String(existing.id)) return true;
+    if (
+      cand.contactId &&
+      String(cand.contactId) === String(existing.contactId) &&
+      cand.type === existing.type &&
+      Math.abs((Number(cand.ts) || 0) - (Number(existing.ts) || 0)) < 4000
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  for (const raw of Array.isArray(vpsEntries) ? vpsEntries : []) {
+    if (!raw || !raw.contactId) continue;
+    const ts = Number(raw.ts) || 0;
+    if (clearedBeforeTs && ts <= clearedBeforeTs) continue;
+    if (raw.actId && dismissedSet.has(String(raw.actId))) continue;
+    if (raw.id && dismissedSet.has(String(raw.id))) continue;
+    if (baseList.some(item => isDuplicate(raw, item))) continue;
+
+    const defaultUnread = wasInitialized
+      ? true
+      : (raw.category === 'taken' && (now - ts) < 24 * 60 * 60 * 1000);
+
+    baseList.push({
+      ...raw,
+      ts: ts || now,
+      unread: raw.unread !== undefined ? Boolean(raw.unread) : defaultUnread
+    });
+    addedCount++;
+  }
+
+  baseList.sort((a, b) => (Number(b?.ts) || 0) - (Number(a?.ts) || 0));
+  if (baseList.length > 120) baseList.length = 120;
+  return { merged: baseList, addedCount };
+}
+
+async function syncVpsActivityHistory({ accountKey = '', force = false } = {}) {
+  const now = Date.now();
+  if (!force && now < _vpsNextAllowedSyncAt) {
+    const stored = await chrome.storage.local.get(['radarVpsSyncState']);
+    return stored.radarVpsSyncState || { status: 'offline', backoff: true };
+  }
+  if (_vpsSyncInFlight && !force) return _vpsSyncInFlight;
+
+  const runner = (async () => {
+    try {
+      const stored = await chrome.storage.local.get([
+        'radarActiveAccountKey',
+        'radarActivityLogsByAccount',
+        'radarActivitySyncMetaByAccount',
+        'radarVpsSyncState'
+      ]);
+
+      const acctKey = String(accountKey || stored.radarActiveAccountKey?.key || '').trim();
+      const statusRes = await proxyFirebaseRequest({
+        path: 'radar_activity_hub/status',
+        method: 'GET',
+        useEtag: true,
+        cacheTtlMs: force ? 0 : 20000,
+        bypassCache: Boolean(force),
+        timeoutMs: 5500
+      });
+
+      if (!statusRes.ok) {
+        _vpsSyncConsecutiveFails++;
+        const backoffMs = Math.min(5 * 60 * 1000, 10000 * Math.pow(2, Math.min(_vpsSyncConsecutiveFails - 1, 5)));
+        _vpsNextAllowedSyncAt = Date.now() + backoffMs;
+        const offlineState = {
+          ...(stored.radarVpsSyncState || {}),
+          status: 'offline',
+          wsConnected: false,
+          loginRequired: false,
+          lastAttemptAt: Date.now(),
+          error: statusRes.error || 'VPS no accesible',
+          consecutiveFails: _vpsSyncConsecutiveFails
+        };
+        await chrome.storage.local.set({ radarVpsSyncState: offlineState });
+        return { ok: false, ...offlineState };
+      }
+
+      _vpsSyncConsecutiveFails = 0;
+      _vpsNextAllowedSyncAt = 0;
+
+      const sData = (statusRes.data && typeof statusRes.data === 'object') ? statusRes.data : null;
+      const serverClockNow = Number(statusRes.serverNowMs) || Date.now();
+      const beatAgeMs = sData?.lastBeatAt ? Math.max(0, serverClockNow - Number(sData.lastBeatAt)) : Infinity;
+      const isHeartbeatFresh = beatAgeMs < 130000;
+
+      let vpsStatus = 'offline';
+      if (sData?.online === true && isHeartbeatFresh) {
+        vpsStatus = (sData.wsConnected === true && !sData.loginRequired) ? 'online' : 'degraded';
+      }
+
+      let addedCount = 0;
+      if (acctKey) {
+        const acctRes = await proxyFirebaseRequest({
+          path: `radar_activity_hub/accounts/${encodeURIComponent(acctKey)}`,
+          method: 'GET',
+          useEtag: true,
+          cacheTtlMs: force ? 0 : 20000,
+          bypassCache: Boolean(force),
+          timeoutMs: 6000
+        });
+
+        const vpsEntries = Array.isArray(acctRes?.data?.entries) ? acctRes.data.entries : [];
+        const byAcct = (stored.radarActivityLogsByAccount && typeof stored.radarActivityLogsByAccount === 'object')
+          ? { ...stored.radarActivityLogsByAccount }
+          : {};
+        const syncMetaMap = (stored.radarActivitySyncMetaByAccount && typeof stored.radarActivitySyncMetaByAccount === 'object')
+          ? { ...stored.radarActivitySyncMetaByAccount }
+          : {};
+        const curMeta = { ...(syncMetaMap[acctKey] || {}) };
+
+        const { merged, addedCount: delta } = mergeEntriesIntoAccountLogs(byAcct[acctKey], vpsEntries, curMeta);
+        addedCount = delta;
+        curMeta.initialized = true;
+        curMeta.lastVpsSyncAt = Date.now();
+        syncMetaMap[acctKey] = curMeta;
+
+        if (addedCount > 0 || !stored.radarActivitySyncMetaByAccount?.[acctKey]?.initialized) {
+          byAcct[acctKey] = merged;
+          await chrome.storage.local.set({
+            radarActivityLogsByAccount: byAcct,
+            radarActivitySyncMetaByAccount: syncMetaMap
+          });
+          if (addedCount > 0) updateBadge();
+        }
+      }
+
+      const nextState = {
+        status: vpsStatus,
+        wsConnected: Boolean(sData?.wsConnected),
+        loginRequired: Boolean(sData?.loginRequired),
+        startedAt: Number(sData?.startedAt) || 0,
+        lastBeatAt: Number(sData?.lastBeatAt) || 0,
+        lastSyncAt: Date.now(),
+        lastAttemptAt: Date.now(),
+        syncedNewCount: addedCount,
+        consecutiveFails: 0,
+        error: null
+      };
+      await chrome.storage.local.set({ radarVpsSyncState: nextState });
+      return { ok: true, ...nextState };
+    } catch (err) {
+      const nextErr = {
+        status: 'offline',
+        wsConnected: false,
+        lastAttemptAt: Date.now(),
+        error: err?.message || 'Error sincronizando con VPS'
+      };
+      await chrome.storage.local.set({ radarVpsSyncState: nextErr }).catch(() => {});
+      return { ok: false, ...nextErr };
+    } finally {
+      _vpsSyncInFlight = null;
+    }
+  })();
+
+  if (!force) _vpsSyncInFlight = runner;
+  return runner;
+}
+
+setTimeout(() => { syncVpsActivityHistory({ force: false }).catch(() => {}); }, 4000);
+setInterval(() => { syncVpsActivityHistory({ force: false }).catch(() => {}); }, 5 * 60 * 1000);
 
 // =========================================================================
 // Turn Coordination Hub Proxy, Permission Verification & Lease Keepalive

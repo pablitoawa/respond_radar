@@ -24,6 +24,10 @@ let planPricesConfig = {
 };
 let isKeyboardNavEnabled = true;
 let isAutoPausaTagEnabled = false;
+let radarBadgeMetric = 'leads';
+let popupActivityLogsByAccount = {};
+let popupActiveAccountKey = null;
+let popupVpsSyncState = null;
 let radarOperatorName = '';
 
 function getPopupAdvisorDisplayName() {
@@ -108,6 +112,10 @@ async function initData() {
     'planPricesConfig',
     'keyboardNavigationEnabled',
     'autoPausaTagEnabled',
+    'radarBadgeMetric',
+    'radarActivityLogsByAccount',
+    'radarActiveAccountKey',
+    'radarVpsSyncState',
     'radarOperatorName'
   ]);
   watchedLeads = data.watchedLeads || {};
@@ -126,6 +134,16 @@ async function initData() {
   }
   if (data.autoPausaTagEnabled !== undefined) {
     isAutoPausaTagEnabled = !!data.autoPausaTagEnabled;
+  }
+  radarBadgeMetric = data.radarBadgeMetric === 'actions' ? 'actions' : 'leads';
+  if (data.radarActivityLogsByAccount && typeof data.radarActivityLogsByAccount === 'object') {
+    popupActivityLogsByAccount = data.radarActivityLogsByAccount;
+  }
+  if (data.radarActiveAccountKey && typeof data.radarActiveAccountKey === 'object') {
+    popupActiveAccountKey = data.radarActiveAccountKey;
+  }
+  if (data.radarVpsSyncState && typeof data.radarVpsSyncState === 'object') {
+    popupVpsSyncState = data.radarVpsSyncState;
   }
   if (data.commissionConfig) {
     commissionConfig = { ...commissionConfig, ...data.commissionConfig };
@@ -685,6 +703,19 @@ function setupEventListeners() {
     updateAutoPausaTagUI();
   });
 
+  const badgeLeadsBtn = document.getElementById('badge-metric-leads-btn');
+  const badgeActionsBtn = document.getElementById('badge-metric-actions-btn');
+  badgeLeadsBtn?.addEventListener('click', async () => {
+    radarBadgeMetric = 'leads';
+    await chrome.storage.local.set({ radarBadgeMetric: 'leads' });
+    updateBadgeMetricUI();
+  });
+  badgeActionsBtn?.addEventListener('click', async () => {
+    radarBadgeMetric = 'actions';
+    await chrome.storage.local.set({ radarBadgeMetric: 'actions' });
+    updateBadgeMetricUI();
+  });
+
   const btnMarkAll = document.getElementById('btn-mark-all-read');
   btnMarkAll?.addEventListener('click', () => {
     markAllAsRead();
@@ -695,6 +726,7 @@ function setupEventListeners() {
   updateWidgetVisibilityUI();
   updateKeyboardNavUI();
   updateAutoPausaTagUI();
+  updateBadgeMetricUI();
 }
 
 let currentView = 'leads';
@@ -713,6 +745,7 @@ function setupViewNavigation() {
       if (targetView === 'sales') {
         renderSalesCustomList();
       } else if (targetView === 'settings') {
+        updateBadgeMetricUI();
         if (typeof runPopupPermissionCheck === 'function') runPopupPermissionCheck();
       }
     });
@@ -1225,6 +1258,38 @@ function updateAutoPausaTagUI() {
     if (icon) icon.innerHTML = window.RadarIcons?.render('tag', 15) || '🏷️';
     if (label) label.innerText = 'Etiqueta "PAUSA" Automática Desactivada';
     sw?.classList.remove('active');
+  }
+}
+
+function updateBadgeMetricUI() {
+  const icon = document.getElementById('badge-metric-icon');
+  const desc = document.getElementById('badge-metric-desc');
+  const leadsBtn = document.getElementById('badge-metric-leads-btn');
+  const actionsBtn = document.getElementById('badge-metric-actions-btn');
+
+  if (icon) {
+    icon.innerHTML = window.RadarIcons?.render(radarBadgeMetric === 'actions' ? 'list' : 'radio', 15) || '🔢';
+  }
+  leadsBtn?.classList.toggle('active', radarBadgeMetric !== 'actions');
+  actionsBtn?.classList.toggle('active', radarBadgeMetric === 'actions');
+
+  if (desc) {
+    if (radarBadgeMetric === 'actions') {
+      const acctKey = popupActiveAccountKey?.key || '';
+      const acctName = popupActiveAccountKey?.name || '';
+      const logs = (acctKey && Array.isArray(popupActivityLogsByAccount?.[acctKey]))
+        ? popupActivityLogsByAccount[acctKey]
+        : [];
+      const unread = logs.filter(item => item && item.unread !== false).length;
+      const vpsTag = popupVpsSyncState?.status === 'online'
+        ? ' · VPS 24/7 Activo'
+        : (popupVpsSyncState?.status === 'degraded' ? ' · VPS sin sesión' : ' · VPS offline');
+      desc.innerText = acctName
+        ? `${acctName}: ${unread} sin ver · ${logs.length} total${vpsTag}`
+        : `Acciones: ${unread} sin ver · ${logs.length} total${vpsTag}`;
+    } else {
+      desc.innerText = 'Mostrando contador actual de tus leads en Respond.io';
+    }
   }
 }
 

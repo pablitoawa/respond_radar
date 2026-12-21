@@ -6,6 +6,12 @@ var radarApartadorMode = 'flash';
 var radarHumanAgileSeconds = 3.0;
 var autoPausaTagEnabled = false;
 var radarGlobalTurnState = { activeLock: null, config: null, userRule: null, broadcast: null, serverNowMs: Date.now() };
+var radarBadgeMetric = 'leads';
+var radarActivityLogsByAccount = {};
+var radarActiveAccountKey = null;
+var radarActivitySyncMetaByAccount = {};
+var radarAssignedSnapshotByAccount = {};
+var radarVpsSyncState = { status: 'unknown', wsConnected: false, loginRequired: false, startedAt: 0, lastBeatAt: 0, lastSyncAt: 0 };
 
 function normalizeRadarAgileSeconds(raw) {
   const num = parseFloat(String(raw ?? '').replace(',', '.').trim());
@@ -923,11 +929,33 @@ function estimateChatAgeDays(timeStr) {
 
 async function loadStoredData() {
   try {
-    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled', 'radarOperatorName', 'radarApartadorMode', 'radarHumanAgileSeconds', 'autoPausaTagEnabled']);
+    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled', 'radarOperatorName', 'radarApartadorMode', 'radarHumanAgileSeconds', 'autoPausaTagEnabled', 'radarBadgeMetric', 'radarActivityLogsByAccount', 'radarActiveAccountKey', 'radarActivitySyncMetaByAccount', 'radarAssignedSnapshotByAccount', 'radarVpsSyncState']);
     watchedLeads = data.watchedLeads || {};
     phraseTrackedLeads = data.phraseTrackedLeads || {};
     autoAssignQueue = data.autoAssignQueue || {};
     dismissedLeads = data.dismissedLeads || {};
+    radarBadgeMetric = data.radarBadgeMetric === 'actions' ? 'actions' : 'leads';
+    if (data.radarActivityLogsByAccount && typeof data.radarActivityLogsByAccount === 'object' && !Array.isArray(data.radarActivityLogsByAccount)) {
+      const sanitizedLogs = {};
+      for (const [k, arr] of Object.entries(data.radarActivityLogsByAccount)) {
+        if (Array.isArray(arr)) sanitizedLogs[k] = arr.slice(0, 120);
+      }
+      radarActivityLogsByAccount = sanitizedLogs;
+    } else {
+      radarActivityLogsByAccount = {};
+    }
+    if (data.radarActiveAccountKey && typeof data.radarActiveAccountKey === 'object') {
+      radarActiveAccountKey = data.radarActiveAccountKey;
+    }
+    if (data.radarActivitySyncMetaByAccount && typeof data.radarActivitySyncMetaByAccount === 'object') {
+      radarActivitySyncMetaByAccount = { ...data.radarActivitySyncMetaByAccount };
+    }
+    if (data.radarAssignedSnapshotByAccount && typeof data.radarAssignedSnapshotByAccount === 'object') {
+      radarAssignedSnapshotByAccount = { ...data.radarAssignedSnapshotByAccount };
+    }
+    if (data.radarVpsSyncState && typeof data.radarVpsSyncState === 'object') {
+      radarVpsSyncState = { ...radarVpsSyncState, ...data.radarVpsSyncState };
+    }
     try {
       const storageOp = typeof data.radarOperatorName === 'string' ? data.radarOperatorName.trim() : '';
       const lsOp = (localStorage.getItem('__radar_operator_name') || '').trim();
@@ -1041,7 +1069,276 @@ async function loadStoredData() {
 
     if (typeof updateWidgetUI === 'function') updateWidgetUI();
     if (typeof updateChatListBadges === 'function') updateChatListBadges();
+    if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
   } catch (e) {
     console.error('Error loading stored data:', e);
   }
+}
+
+// -------------------------------------------------------------------------
+// Estado y Persistencia del Historial de Acciones por Cuenta Respond.io
+// -------------------------------------------------------------------------
+
+const MAX_ACTIVITY_LOGS_PER_ACCOUNT = 120;
+let _actLogPersistTimer = null;
+
+function normActivityPersonName(v) {
+  return String(v || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildAccountLogStorageKey(id, name) {
+  const cleanId = String(id || '').trim();
+  if (cleanId && cleanId !== 'null' && cleanId !== 'undefined' && !cleanId.includes('|')) {
+    return `uid_${cleanId}`;
+  }
+  const cleanName = normActivityPersonName(name);
+  if (cleanName) {
+    return `name_${cleanName.replace(/[^a-z0-9]+/g, '_')}`;
+  }
+  return '';
+}
+
+function resolveCurrentActivityAccount() {
+  let id = '';
+  let name = '';
+  let verified = false;
+
+  try {
+    if (typeof apiSessionState === 'object' && apiSessionState) {
+      const vId = String(apiSessionState.verifiedUserId || '').trim();
+      const vName = String(apiSessionState.verifiedUserName || '').trim();
+      if (vId || vName) {
+        id = vId || String(apiSessionState.userId || '').trim();
+        name = vName || String(apiSessionState.userName || '').trim();
+        verified = true;
+      }
+    }
+  } catch (e) {}
+
+  if (!id && !name) {
+    try {
+      const rawSess = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('__radar_api_session') : null;
+      if (rawSess) {
+        const parsed = JSON.parse(rawSess);
+        const vId = String(parsed?.verifiedUserId || '').trim();
+        const vName = String(parsed?.verifiedUserName || '').trim();
+        if (vId || vName) {
+          id = vId || String(parsed.userId || '').trim();
+          name = vName || String(parsed.userName || '').trim();
+          verified = true;
+        }
+      }
+    } catch (e) {}
+  }
+
+  if (!id || !name) {
+    try {
+      const rawTraits = typeof localStorage !== 'undefined' ? localStorage.getItem('ajs_user_traits') : null;
+      if (rawTraits) {
+        const traits = JSON.parse(rawTraits);
+        const tId = String(traits?.userId || traits?.id || '').trim();
+        const tName = String(traits?.displayName || traits?.name || traits?.fullName || [traits?.firstName, traits?.lastName].filter(Boolean).join(' ')).trim();
+        if (!id && tId) { id = tId; verified = true; }
+        if (!name && tName) { name = tName; verified = true; }
+      }
+      if (!id) {
+        const rawUid = typeof localStorage !== 'undefined' ? localStorage.getItem('ajs_user_id') : null;
+        const cleanUid = String(rawUid || '').replace(/^"|"$/g, '').trim();
+        if (cleanUid) { id = cleanUid; verified = true; }
+      }
+    } catch (e) {}
+  }
+
+  if (!id && !name && radarActiveAccountKey && typeof radarActiveAccountKey === 'object') {
+    id = String(radarActiveAccountKey.id || '').trim();
+    name = String(radarActiveAccountKey.name || '').trim();
+  }
+
+  const key = buildAccountLogStorageKey(id, name);
+  return { key, id, name, verified };
+}
+
+function setActiveActivityAccount(id, name, verified = false) {
+  const cleanId = String(id || '').trim();
+  const cleanName = String(name || '').trim();
+  const key = buildAccountLogStorageKey(cleanId, cleanName);
+  if (!key) return null;
+
+  const curKey = radarActiveAccountKey?.key || '';
+  const curName = radarActiveAccountKey?.name || '';
+  const curVerified = Boolean(radarActiveAccountKey?.verified);
+  if (!verified && curVerified && curKey && curKey !== key) {
+    return radarActiveAccountKey;
+  }
+
+  if (curKey !== key || (cleanName && cleanName !== curName) || (verified && !curVerified)) {
+    radarActiveAccountKey = {
+      key,
+      id: cleanId || radarActiveAccountKey?.id || '',
+      name: cleanName || radarActiveAccountKey?.name || '',
+      verified: Boolean(verified || curVerified),
+      updatedAt: Date.now()
+    };
+    safeStorageSet({ radarActiveAccountKey });
+    if (typeof updateActivityLogPillUI === 'function') {
+      updateActivityLogPillUI();
+    }
+  }
+  return radarActiveAccountKey;
+}
+
+function getActiveAccountLogs() {
+  const acct = resolveCurrentActivityAccount();
+  if (!acct.key) return [];
+  const list = radarActivityLogsByAccount?.[acct.key];
+  return Array.isArray(list) ? list : [];
+}
+
+function getActiveAccountUnreadActionsCount() {
+  const list = getActiveAccountLogs();
+  let count = 0;
+  for (const item of list) {
+    if (item && item.unread !== false) count++;
+  }
+  return count;
+}
+
+function scheduleActivityLogsPersist() {
+  if (_actLogPersistTimer) return;
+  _actLogPersistTimer = setTimeout(() => {
+    _actLogPersistTimer = null;
+    safeStorageSet({ radarActivityLogsByAccount });
+  }, 300);
+}
+
+function appendAccountActivityLog(acctId, acctName, entry) {
+  if (!entry || !entry.contactId) return false;
+  const acct = setActiveActivityAccount(acctId, acctName, true) || resolveCurrentActivityAccount();
+  const key = acct?.key || buildAccountLogStorageKey(acctId, acctName);
+  if (!key) return false;
+
+  if (!radarActivityLogsByAccount || typeof radarActivityLogsByAccount !== 'object') {
+    radarActivityLogsByAccount = {};
+  }
+  const existing = Array.isArray(radarActivityLogsByAccount[key]) ? [...radarActivityLogsByAccount[key]] : [];
+  const cleanEntry = {
+    unread: true,
+    ...entry,
+    ts: Number(entry.ts) || Date.now()
+  };
+
+  existing.unshift(cleanEntry);
+  if (existing.length > MAX_ACTIVITY_LOGS_PER_ACCOUNT) {
+    existing.length = MAX_ACTIVITY_LOGS_PER_ACCOUNT;
+  }
+  radarActivityLogsByAccount[key] = existing;
+  scheduleActivityLogsPersist();
+
+  if (typeof updateActivityLogPillUI === 'function') {
+    updateActivityLogPillUI();
+  }
+  return true;
+}
+
+function markAllAccountActivitiesRead() {
+  const acct = resolveCurrentActivityAccount();
+  if (!acct.key || !Array.isArray(radarActivityLogsByAccount?.[acct.key])) return;
+  let changed = false;
+  const updated = radarActivityLogsByAccount[acct.key].map(item => {
+    if (item && item.unread !== false) {
+      changed = true;
+      return { ...item, unread: false };
+    }
+    return item;
+  });
+  if (changed) {
+    radarActivityLogsByAccount[acct.key] = updated;
+    safeStorageSet({ radarActivityLogsByAccount });
+    if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+  }
+}
+
+function markAccountActivityRead(entryId) {
+  const acct = resolveCurrentActivityAccount();
+  if (!acct.key || !Array.isArray(radarActivityLogsByAccount?.[acct.key])) return;
+  let changed = false;
+  radarActivityLogsByAccount[acct.key] = radarActivityLogsByAccount[acct.key].map(item => {
+    if (item && item.id === entryId && item.unread !== false) {
+      changed = true;
+      return { ...item, unread: false };
+    }
+    return item;
+  });
+  if (changed) {
+    safeStorageSet({ radarActivityLogsByAccount });
+    if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+  }
+}
+
+function removeAccountActivityEntry(entryId) {
+  const acct = resolveCurrentActivityAccount();
+  if (!acct.key || !Array.isArray(radarActivityLogsByAccount?.[acct.key])) return;
+  const target = radarActivityLogsByAccount[acct.key].find(item => item && item.id === entryId);
+  const before = radarActivityLogsByAccount[acct.key].length;
+  radarActivityLogsByAccount[acct.key] = radarActivityLogsByAccount[acct.key].filter(item => item && item.id !== entryId);
+  if (radarActivityLogsByAccount[acct.key].length !== before) {
+    const meta = { ...(radarActivitySyncMetaByAccount[acct.key] || {}) };
+    const dismissed = new Set(Array.isArray(meta.dismissedIds) ? meta.dismissedIds : []);
+    if (target?.actId) dismissed.add(String(target.actId));
+    if (target?.id) dismissed.add(String(target.id));
+    meta.dismissedIds = [...dismissed].slice(-120);
+    radarActivitySyncMetaByAccount[acct.key] = meta;
+    safeStorageSet({ radarActivityLogsByAccount, radarActivitySyncMetaByAccount });
+    if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+  }
+}
+
+function clearAccountActivities(filterKind = 'all') {
+  const acct = resolveCurrentActivityAccount();
+  if (!acct.key || !Array.isArray(radarActivityLogsByAccount?.[acct.key])) return;
+  const curList = radarActivityLogsByAccount[acct.key];
+  const meta = { ...(radarActivitySyncMetaByAccount[acct.key] || {}) };
+  if (filterKind === 'taken' || filterKind === 'mine') {
+    const removed = curList.filter(item => item?.category === filterKind);
+    const dismissed = new Set(Array.isArray(meta.dismissedIds) ? meta.dismissedIds : []);
+    for (const r of removed) {
+      if (r?.actId) dismissed.add(String(r.actId));
+      if (r?.id) dismissed.add(String(r.id));
+    }
+    meta.dismissedIds = [...dismissed].slice(-120);
+    radarActivityLogsByAccount[acct.key] = curList.filter(item => item?.category !== filterKind);
+  } else {
+    meta.clearedBeforeTs = Date.now();
+    radarActivityLogsByAccount[acct.key] = [];
+  }
+  radarActivitySyncMetaByAccount[acct.key] = meta;
+  safeStorageSet({ radarActivityLogsByAccount, radarActivitySyncMetaByAccount });
+  if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+}
+
+let _lastContentVpsSyncTriggerAt = 0;
+function triggerVpsActivitySync(force = false) {
+  const now = Date.now();
+  if (!force && now - _lastContentVpsSyncTriggerAt < 35000) return Promise.resolve(radarVpsSyncState);
+  _lastContentVpsSyncTriggerAt = now;
+  const acct = resolveCurrentActivityAccount();
+  if (!acct.key) return Promise.resolve(radarVpsSyncState);
+  return new Promise((resolve) => {
+    if (typeof safeSendMessage !== 'function') {
+      resolve(radarVpsSyncState);
+      return;
+    }
+    safeSendMessage({ type: 'RADAR_SYNC_VPS_HISTORY', payload: { accountKey: acct.key, force } }, (res) => {
+      if (res && typeof res === 'object') {
+        radarVpsSyncState = { ...radarVpsSyncState, ...res };
+        if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
+      }
+      resolve(radarVpsSyncState);
+    });
+  });
 }

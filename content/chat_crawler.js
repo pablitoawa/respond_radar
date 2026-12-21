@@ -2463,3 +2463,562 @@ async function learnCurrentActiveChat() {
     setTimeout(hideCrawlProgressToast, 3000);
   }
 }
+
+// =========================================================================
+// Procesador de Acciones de Cuenta en Tiempo Real + Snapshot Offline
+// =========================================================================
+const _actSeenEventIds = new Set();
+const _actSeenSynthKeys = new Map();
+const _actContactStates = new Map();
+const _actRecentClaims = new Map();
+const _actRecentBotBounces = new Map();
+const _actRecentCloses = new Map();
+
+function _actPruneMaps() {
+  const now = Date.now();
+  for (const [k, v] of _actRecentClaims) if (now - v.at > 120000) _actRecentClaims.delete(k);
+  for (const [k, v] of _actRecentBotBounces) if (now - v.at > 180000) _actRecentBotBounces.delete(k);
+  for (const [k, ts] of _actRecentCloses) if (now - ts > 15000) _actRecentCloses.delete(k);
+  for (const [k, ts] of _actSeenSynthKeys) if (now - ts > 8000) _actSeenSynthKeys.delete(k);
+  if (_actContactStates.size > 1500) {
+    const excess = _actContactStates.size - 1200;
+    let i = 0;
+    for (const k of _actContactStates.keys()) {
+      _actContactStates.delete(k);
+      if (++i >= excess) break;
+    }
+  }
+}
+
+function _actUpdateContactState(contactId, patch) {
+  const prev = _actContactStates.get(contactId) || {};
+  const next = { ...prev, ...patch, updatedAt: Date.now() };
+  if (patch.assigneeId && !patch.assigneeIsBot) {
+    next.lastHumanId = patch.assigneeId;
+    next.lastHumanName = patch.assigneeName || prev.lastHumanName || '';
+  }
+  _actContactStates.set(contactId, next);
+  return next;
+}
+
+function _actFormatActor(actorId, actorNombre, source, aiAgentName, workflowName) {
+  if (actorNombre) return actorNombre;
+  if (aiAgentName) return aiAgentName;
+  if (workflowName) return `Flujo (${workflowName})`;
+  if (source === 'workflow' || source === 'automation') return 'Flujo automático';
+  if (source === 'bot' || source === 'ai_agent') return 'Bot / IA';
+  if (source === 'api') return 'API / Sistema';
+  if (source === 'auto_close') return 'Cierre automático';
+  if (actorId) return `Usuario #${actorId}`;
+  return 'Sistema';
+}
+
+function _actMatchesSelf(idVal, nameVal, acct) {
+  const myId = String(acct?.id || '').trim();
+  const idStr = String(idVal || '').trim();
+  if (myId && idStr && idStr === myId) return true;
+  if (typeof normActivityPersonName === 'function') {
+    const myNorm = normActivityPersonName(acct?.name || '');
+    const nNorm = normActivityPersonName(nameVal || '');
+    if (myNorm && nNorm && nNorm === myNorm) return true;
+  }
+  return false;
+}
+
+function _actMatchesCollaborators(list, myId, myName, acct) {
+  if (!Array.isArray(list)) return false;
+  for (const c of list) {
+    if (typeof c === 'string') {
+      if (myId && c === myId) return true;
+    } else if (c && _actMatchesSelf(c.id, c.name, acct)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function processIncomingAccountActivity(detail) {
+  const ev = detail?.event;
+  if (!ev || !ev.contactId) return;
+
+  const rawAcct = detail?.account || {};
+  if (rawAcct.id || rawAcct.name) {
+    if (typeof setActiveActivityAccount === 'function') {
+      setActiveActivityAccount(rawAcct.id, rawAcct.name, Boolean(rawAcct.verified !== false));
+    }
+  }
+  const acct = typeof resolveCurrentActivityAccount === 'function'
+    ? resolveCurrentActivityAccount()
+    : { id: String(rawAcct.id || ''), name: String(rawAcct.name || ''), key: '' };
+  if (!acct?.id && !acct?.name) return;
+
+  _actPruneMaps();
+
+  const cid = String(ev.contactId).trim();
+  const sid = String(ev.spaceId || '384258');
+  const et = String(ev.eventType || '').toLowerCase();
+  const ts = Number(ev.ts) || Date.now();
+  const contactName = String(ev.contactName || '').trim()
+    || (typeof watchedLeads === 'object' && watchedLeads[cid]?.name)
+    || `Lead #${cid}`;
+
+  if (ev.actId) {
+    if (_actSeenEventIds.has(ev.actId)) return;
+    _actSeenEventIds.add(ev.actId);
+    if (_actSeenEventIds.size > 800) {
+      _actSeenEventIds.delete(_actSeenEventIds.values().next().value);
+    }
+  } else {
+    const bucket = Math.floor(ts / 2000);
+    const synthKey = `${cid}|${et}|${ev.tagId || ''}|${ev.contactFieldId || ''}|${bucket}`;
+    if (_actSeenSynthKeys.has(synthKey)) return;
+    _actSeenSynthKeys.set(synthKey, Date.now());
+  }
+
+  let cached = _actContactStates.get(cid) || {};
+  if (ev.contactAssigneeId) {
+    cached = _actUpdateContactState(cid, {
+      assigneeId: ev.contactAssigneeId,
+      assigneeName: ev.contactAssigneeNombre || '',
+      assigneeIsBot: Boolean(ev.contactAssigneeIsBot)
+    });
+  }
+
+  const actorId = ev.actorId ? String(ev.actorId) : null;
+  const actorNombre = String(ev.actorNombre || '').trim();
+  const actorIsMe = _actMatchesSelf(actorId, actorNombre, acct);
+  const actorDisplay = _actFormatActor(actorId, actorNombre, ev.source, ev.aiAgentName, ev.workflowName);
+
+  const emitLog = (fields) => {
+    if (typeof appendAccountActivityLog !== 'function') return;
+    appendAccountActivityLog(acct.id, acct.name, {
+      id: `${ts}_${cid}_${Math.random().toString(36).slice(2, 7)}`,
+      actId: ev.actId || '',
+      contactId: cid,
+      spaceId: sid,
+      contactName,
+      actorName: actorDisplay,
+      ts,
+      ...fields
+    });
+  };
+
+  if (/^on_user_assigned(_|$)/.test(et)) {
+    let prevId = ev.previoId || cached.assigneeId || null;
+    let prevName = ev.previoNombre || cached.assigneeName || '';
+    let prevIsBot = Boolean(ev.previoIsBot || cached.assigneeIsBot);
+
+    const newId = ev.nuevoId || null;
+    const newName = String(ev.nuevoNombre || '').trim();
+    const newIsBot = Boolean(ev.nuevoIsBot);
+    const isAutomated = Boolean(ev.auto || (ev.source && ev.source !== 'user'));
+
+    if (newIsBot && isAutomated) {
+      if (prevId && !prevIsBot) {
+        _actRecentBotBounces.set(cid, { humanId: prevId, humanName: prevName, at: Date.now() });
+      }
+      _actContactStates.set(cid, { ...cached, assigneeId: newId, assigneeName: newName, assigneeIsBot: true, updatedAt: Date.now() });
+      return;
+    }
+
+    if (!prevId || prevIsBot) {
+      const bounce = _actRecentBotBounces.get(cid);
+      if (bounce && Date.now() - bounce.at < 180000) {
+        _actRecentBotBounces.delete(cid);
+        if (newId === bounce.humanId) {
+          _actUpdateContactState(cid, { assigneeId: newId, assigneeName: newName, assigneeIsBot: false });
+          return;
+        }
+        prevId = bounce.humanId;
+        prevName = bounce.humanName;
+        prevIsBot = false;
+      } else {
+        _actRecentClaims.set(cid, { byId: newId, byName: newName, at: Date.now() });
+        _actUpdateContactState(cid, { assigneeId: newId, assigneeName: newName, assigneeIsBot: newIsBot });
+        return;
+      }
+    }
+
+    if (prevId === newId) return;
+    _actUpdateContactState(cid, { assigneeId: newId, assigneeName: newName, assigneeIsBot: newIsBot });
+
+    const prevIsMe = _actMatchesSelf(prevId, prevName, acct);
+    const newIsMe = _actMatchesSelf(newId, newName, acct);
+    if (!prevIsMe && !newIsMe && !actorIsMe) return;
+
+    const prevDisplay = prevName || (prevId ? `Usuario #${prevId}` : 'Sin asignar');
+    const newDisplay = newName || (newId ? `Usuario #${newId}` : 'Sin asignar');
+
+    if (prevIsMe && !newIsMe) {
+      emitLog({
+        type: 'reassign',
+        category: 'taken',
+        emoji: '🚨',
+        badge: 'TE LO QUITARON',
+        title: actorIsMe ? `Reasignaste a ${newDisplay}` : `Te quitaron este lead`,
+        detail: `${prevDisplay} → ${newDisplay} · Por: ${actorDisplay}`
+      });
+    } else if (!prevIsMe && newIsMe) {
+      emitLog({
+        type: 'reassign',
+        category: 'received',
+        emoji: '📥',
+        badge: 'RECIBIDO',
+        title: `Recibiste lead de ${prevDisplay}`,
+        detail: `${prevDisplay} → ${newDisplay} · Por: ${actorDisplay}`
+      });
+    } else {
+      emitLog({
+        type: 'reassign',
+        category: 'mine',
+        emoji: '🔁',
+        badge: 'TRANSFERIDO',
+        title: `Transferiste a ${newDisplay}`,
+        detail: `${prevDisplay} → ${newDisplay}`
+      });
+    }
+    return;
+  }
+
+  if (/^on_user_unassigned(_|$)/.test(et)) {
+    const prevId = ev.previoId || cached.assigneeId || cached.lastHumanId || null;
+    const prevName = ev.previoNombre || cached.assigneeName || cached.lastHumanName || '';
+    const closedAt = _actRecentCloses.get(cid);
+
+    _actContactStates.set(cid, { ...cached, assigneeId: null, assigneeName: '', assigneeIsBot: false, updatedAt: Date.now() });
+
+    if ((closedAt && Date.now() - closedAt < 5000) || ev.source === 'closeConversation' || (ev.source === 'bot' && !actorId)) {
+      return;
+    }
+
+    const prevIsMe = _actMatchesSelf(prevId, prevName, acct);
+    if (!prevIsMe && !actorIsMe) return;
+
+    const prevDisplay = prevName || (prevId ? `Usuario #${prevId}` : 'Sin asignar');
+    emitLog({
+      type: 'unassign',
+      category: prevIsMe && !actorIsMe ? 'taken' : 'mine',
+      emoji: '🔓',
+      badge: 'DESASIGNADO',
+      title: prevIsMe && !actorIsMe ? `Te desasignaron este lead` : `Lead desasignado`,
+      detail: `${prevDisplay} → Sin asignar · Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (
+    /^on_workflow_(started|ended|ejected)$/.test(et) ||
+    /^on_channel_/.test(et) ||
+    /^on_contact_created$/.test(et) ||
+    /^on_survey_/.test(et) ||
+    /^on_meta_conversion_api$/.test(et) ||
+    /^on_send_tiktok_/.test(et) ||
+    /^on_contact_imported_/.test(et)
+  ) {
+    return;
+  }
+
+  if (ev.activityType === 'comment') {
+    const txt = ev.commentText || '';
+    if (/esperando\s+tu\s+respuesta/i.test(txt) || (!actorId && (ev.source === 'api' || ev.source === 'bot' || ev.source === 'workflow'))) {
+      return;
+    }
+  }
+
+  if (et === 'on_conversation_opened' || /^on_contact_marked_pending(_|$)/.test(et)) {
+    if (ev.source === 'contact' || (!actorId && ev.source !== 'workflow' && ev.source !== 'bot' && ev.source !== 'automation')) {
+      return;
+    }
+  }
+
+  const ownerId = ev.contactAssigneeId || cached.assigneeId || cached.lastHumanId || null;
+  const ownerName = ev.contactAssigneeNombre || cached.assigneeName || cached.lastHumanName || '';
+  const ownerIsMe = _actMatchesSelf(ownerId, ownerName, acct);
+  const collabIsMe = _actMatchesCollaborators(ev.collaborators, acct.id, acct.name, acct)
+    || _actMatchesCollaborators(ev.contactCollaborators, acct.id, acct.name, acct);
+
+  if (!actorIsMe && !ownerIsMe && !collabIsMe) return;
+
+  const isFreshClaim = (() => {
+    const cl = _actRecentClaims.get(cid);
+    return Boolean(cl && Date.now() - cl.at < 45000);
+  })();
+  const flashRunningNow = Boolean(ev.isFlashActiveNow || (typeof flashApartadorState !== 'undefined' && flashApartadorState.active));
+  const catBase = actorIsMe ? 'mine' : 'team';
+
+  if (et === 'on_conversation_closed' || /^on_contact_marked_done(_|$)/.test(et)) {
+    _actRecentCloses.set(cid, Date.now());
+    const isAutoClose = ev.source === 'auto_close';
+    const motivoPart = ev.category ? `Motivo: ${ev.category} · ` : '';
+    emitLog({
+      type: 'close',
+      category: catBase,
+      emoji: isAutoClose ? '🤖' : '🔒',
+      badge: isAutoClose ? 'AUTO-CIERRE' : 'CERRADO',
+      title: isAutoClose ? 'Chat auto-cerrado' : 'Chat cerrado',
+      detail: `${motivoPart}Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (et === 'on_conversation_opened' || /^on_contact_marked_pending(_|$)/.test(et)) {
+    if (isFreshClaim) return;
+    emitLog({
+      type: 'reopen',
+      category: catBase,
+      emoji: '🔓',
+      badge: 'REABIERTO',
+      title: 'Chat reabierto',
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (et === 'on_contact_snoozed' || et === 'on_contact_unsnoozed') {
+    const isSnooze = et === 'on_contact_snoozed';
+    emitLog({
+      type: 'snooze',
+      category: catBase,
+      emoji: isSnooze ? '⏰' : '🔔',
+      badge: isSnooze ? 'POSPUESTO' : 'FIN SNOOZE',
+      title: isSnooze ? 'Chat pospuesto' : 'Posponer finalizado',
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (et === 'on_contact_tag_added' || et === 'on_contact_tag_deleted') {
+    const added = et === 'on_contact_tag_added';
+    const tagLabel = ev.tagName || (ev.tagId ? `Etiqueta #${ev.tagId}` : 'Etiqueta');
+    if (flashRunningNow && tagLabel.toLowerCase() === 'pausa') return;
+    if (isFreshClaim && (tagLabel.toLowerCase() === 'pausa' || ev.source !== 'user')) return;
+    emitLog({
+      type: 'tag',
+      category: catBase,
+      emoji: '🏷️',
+      badge: added ? '+ TAG' : '− TAG',
+      title: added ? `Etiqueta añadida: ${tagLabel}` : `Etiqueta quitada: ${tagLabel}`,
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (/^on_contact_lifecycle_(created|updated|deleted)$/.test(et)) {
+    if (et === 'on_contact_lifecycle_created' && (ev.source !== 'user' || isFreshClaim)) return;
+    if (flashRunningNow && ev.source !== 'user') return;
+    const newLc = et === 'on_contact_lifecycle_deleted' ? 'Sin etapa' : (ev.lifecycleName || (ev.lifecycleId ? `Etapa #${ev.lifecycleId}` : 'Etapa'));
+    const prevLc = ev.prevLifecycleName || '';
+    const lcLine = prevLc ? `${prevLc} → ${newLc}` : newLc;
+    emitLog({
+      type: 'lifecycle',
+      category: catBase,
+      emoji: '🔄',
+      badge: 'ETAPA',
+      title: `Etapa: ${lcLine}`,
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (et === 'on_collaborator_added' || et === 'on_collaborator_deleted') {
+    const added = et === 'on_collaborator_added';
+    const names = (ev.collaborators || []).map(c => c?.name || (c?.id ? `#${c.id}` : '')).filter(Boolean).join(', ') || 'Colaborador';
+    emitLog({
+      type: 'collab',
+      category: catBase,
+      emoji: '👥',
+      badge: added ? '+ COLAB' : '− COLAB',
+      title: added ? `Colaborador añadido: ${names}` : `Colaborador quitado: ${names}`,
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (/^on_bot_status_(on|off)(_|$)/.test(et)) {
+    const isOff = et.startsWith('on_bot_status_off');
+    if (flashRunningNow && isOff) return;
+    if (isFreshClaim && isOff) return;
+    emitLog({
+      type: 'bot',
+      category: catBase,
+      emoji: '🤖',
+      badge: isOff ? 'BOT OFF' : 'BOT ON',
+      title: isOff ? 'Bot apagado en chat' : 'Bot encendido en chat',
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (ev.activityType === 'comment') {
+    const preview = ev.commentText ? ev.commentText.slice(0, 90) : '(sin texto)';
+    emitLog({
+      type: 'comment',
+      category: catBase,
+      emoji: '📝',
+      badge: 'NOTA',
+      title: `Nota: "${preview}"`,
+      detail: `Escrita por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (et === 'on_contact_blocked' || et === 'on_contact_unblocked') {
+    const blocked = et === 'on_contact_blocked';
+    emitLog({
+      type: 'block',
+      category: catBase,
+      emoji: blocked ? '🚫' : '✅',
+      badge: blocked ? 'BLOQUEADO' : 'DESBLOQUEADO',
+      title: blocked ? 'Contacto bloqueado' : 'Contacto desbloqueado',
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (et === 'on_contact_field_updated') {
+    if (flashRunningNow) return;
+    if (!actorId && ev.source !== 'user') return;
+    const fld = ev.fieldName || 'Campo';
+    emitLog({
+      type: 'field',
+      category: catBase,
+      emoji: '✏️',
+      badge: 'CAMPO',
+      title: `${fld}: ${ev.fieldValue || '—'}`,
+      detail: `Editado por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (et === 'on_contact_merged' || et === 'on_contact_unmerged') {
+    emitLog({
+      type: 'merge',
+      category: catBase,
+      emoji: '🔗',
+      badge: et === 'on_contact_merged' ? 'FUSIÓN' : 'DESFUSIÓN',
+      title: et === 'on_contact_merged' ? 'Contacto fusionado' : 'Contacto desfusionado',
+      detail: `Por: ${actorDisplay}`
+    });
+    return;
+  }
+
+  if (ev.tipo === 'llamada') {
+    emitLog({
+      type: 'call',
+      category: catBase,
+      emoji: '📞',
+      badge: 'LLAMADA',
+      title: `Llamada (${ev.callEventType || 'actividad'})`,
+      detail: `Agente: ${actorDisplay}`
+    });
+  }
+}
+
+if (typeof window !== 'undefined' && !window.__radarAccountActivityListenersAttached) {
+  window.__radarAccountActivityListenersAttached = true;
+
+  window.addEventListener('RADAR_API_SESSION_UPDATED', (e) => {
+    const d = e?.detail || {};
+    const vUid = String(d.verifiedUserId || '').trim();
+    const vName = String(d.verifiedUserName || '').trim();
+    if (vUid || vName) {
+      const prevKey = typeof resolveCurrentActivityAccount === 'function' ? resolveCurrentActivityAccount().key : '';
+      const updated = typeof setActiveActivityAccount === 'function'
+        ? setActiveActivityAccount(vUid || d.userId, vName || d.userName, true)
+        : null;
+      if (updated?.key && updated.key !== prevKey && typeof triggerVpsActivitySync === 'function') {
+        triggerVpsActivitySync(true);
+      }
+    }
+  });
+
+  let _snapPersistTimer = null;
+  let _lastOfflineReconcileAt = 0;
+
+  window.addEventListener('RADAR_ASSIGNED_SNAPSHOT_SYNC', (e) => {
+    try {
+      const detail = e?.detail || {};
+      const list = Array.isArray(detail.contacts) ? detail.contacts : [];
+      const rawAcct = detail.account || {};
+      if (rawAcct.id || rawAcct.name) {
+        if (typeof setActiveActivityAccount === 'function') {
+          setActiveActivityAccount(rawAcct.id, rawAcct.name, Boolean(rawAcct.verified));
+        }
+      }
+      const acct = typeof resolveCurrentActivityAccount === 'function' ? resolveCurrentActivityAccount() : null;
+      if (!acct?.key) return;
+
+      const now = Date.now();
+      const prevSnap = radarAssignedSnapshotByAccount?.[acct.key] || { contacts: {}, updatedAt: 0 };
+      const prevMap = (prevSnap.contacts && typeof prevSnap.contacts === 'object') ? prevSnap.contacts : {};
+      const prevUpdatedAt = Number(prevSnap.updatedAt) || 0;
+      const incomingIds = new Set(list.map(c => String(c?.contactId || '').trim()).filter(Boolean));
+
+      const vpsState = typeof radarVpsSyncState === 'object' && radarVpsSyncState ? radarVpsSyncState : {};
+      const beatAge = vpsState.lastBeatAt ? Math.max(0, now - Number(vpsState.lastBeatAt)) : Infinity;
+      const vpsCoveredContinuously = Boolean(
+        vpsState.status === 'online' &&
+        beatAge < 150000 &&
+        vpsState.startedAt &&
+        prevUpdatedAt > 0 &&
+        Number(vpsState.startedAt) <= (prevUpdatedAt + 120000)
+      );
+
+      if (detail.isMineBatch && list.length > 0 && prevUpdatedAt > 0 && !vpsCoveredContinuously && (now - _lastOfflineReconcileAt > 120000)) {
+        const missingIds = [];
+        for (const [cid, info] of Object.entries(prevMap)) {
+          if (!cid || incomingIds.has(cid)) continue;
+          const ageMs = now - (Number(info?.seenAt) || 0);
+          if (ageMs <= 48 * 60 * 60 * 1000 && !_actRecentCloses.has(cid)) {
+            missingIds.push(cid);
+          }
+        }
+        if (missingIds.length > 0) {
+          _lastOfflineReconcileAt = now;
+          window.dispatchEvent(new CustomEvent('RADAR_AUDIT_MISSING_CONTACTS', {
+            detail: { contactIds: missingIds.slice(0, 12), spaceId: detail.spaceId || '384258' }
+          }));
+        }
+      }
+
+      const nextMap = {};
+      if (!detail.isMineBatch) {
+        for (const [cid, info] of Object.entries(prevMap)) {
+          if (cid && info && (now - (Number(info.seenAt) || 0)) <= 48 * 60 * 60 * 1000) {
+            nextMap[cid] = info;
+          }
+        }
+      }
+      for (const c of list) {
+        const cid = String(c?.contactId || '').trim();
+        if (!cid) continue;
+        nextMap[cid] = {
+          name: String(c?.name || prevMap[cid]?.name || `Lead #${cid}`),
+          seenAt: now
+        };
+      }
+      const trimmedEntries = Object.entries(nextMap)
+        .sort((a, b) => (Number(b[1]?.seenAt) || 0) - (Number(a[1]?.seenAt) || 0))
+        .slice(0, 350);
+
+      radarAssignedSnapshotByAccount[acct.key] = {
+        contacts: Object.fromEntries(trimmedEntries),
+        updatedAt: now
+      };
+      if (!_snapPersistTimer && typeof safeStorageSet === 'function') {
+        _snapPersistTimer = setTimeout(() => {
+          _snapPersistTimer = null;
+          safeStorageSet({ radarAssignedSnapshotByAccount });
+        }, 1200);
+      }
+    } catch (err) {}
+  });
+
+  window.addEventListener('RADAR_ACCOUNT_ACTIVITY_EVENT', (e) => {
+    try {
+      processIncomingAccountActivity(e?.detail);
+    } catch (err) {
+      console.warn('⚠️ [RespondRadar ActivityLog] Error procesando evento:', err);
+    }
+  });
+}
