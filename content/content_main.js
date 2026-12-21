@@ -28,9 +28,12 @@ const observer = new MutationObserver((mutations) => {
     if (target) {
       if (
         target.id === 'respond-radar-widget' ||
+        target.id === 'radar-sla-pill' ||
+        target.id === 'radar-sla-popover' ||
+        target.id === 'radar-toast-container' ||
         target.id === 'radar-activity-pill' ||
         target.id === 'radar-activity-popover' ||
-        target.closest?.('#respond-radar-widget, #radar-activity-pill, #radar-activity-popover')
+        target.closest?.('#respond-radar-widget, #radar-sla-pill, #radar-sla-popover, #radar-toast-container, #radar-activity-pill, #radar-activity-popover')
       ) continue;
       if (target.classList?.contains('radar-chat-badge') || target.classList?.contains('radar-has-badge')) continue;
     }
@@ -169,6 +172,32 @@ chrome.storage.onChanged.addListener((changes, area) => {
       }
       if (typeof updateWidgetUI === 'function') updateWidgetUI();
     }
+    if (changes.slaPreAlertsEnabled !== undefined) {
+      slaPreAlertsEnabled = changes.slaPreAlertsEnabled.newValue !== false;
+      try {
+        localStorage.setItem('__radar_sla_enabled', slaPreAlertsEnabled ? '1' : '0');
+        window.dispatchEvent(new CustomEvent('RADAR_SET_SLA_PREALERTS_ENABLED', { detail: { enabled: slaPreAlertsEnabled } }));
+      } catch (e) {}
+      if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+      if (slaPreAlertsEnabled) {
+        if (typeof triggerSlaInboxWindowPreload === 'function') {
+          triggerSlaInboxWindowPreload(350, false).then(() => {
+            if (typeof evaluateSlaPreAlerts === 'function') evaluateSlaPreAlerts();
+          }).catch(() => {});
+        } else if (typeof evaluateSlaPreAlerts === 'function') {
+          evaluateSlaPreAlerts();
+        }
+      }
+    }
+    if (changes.slaWaitingChats !== undefined) {
+      slaWaitingChats = (changes.slaWaitingChats.newValue && typeof changes.slaWaitingChats.newValue === 'object')
+        ? { ...changes.slaWaitingChats.newValue }
+        : {};
+      if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+    }
+    if (changes.slaOwnerUid !== undefined) {
+      slaOwnerUid = typeof changes.slaOwnerUid.newValue === 'string' ? changes.slaOwnerUid.newValue.trim() : '';
+    }
     if (changes.radarActivityLogsByAccount !== undefined) {
       const nextLogs = changes.radarActivityLogsByAccount.newValue;
       radarActivityLogsByAccount = (nextLogs && typeof nextLogs === 'object' && !Array.isArray(nextLogs))
@@ -236,8 +265,23 @@ const pollInterval = setInterval(() => {
     if (typeof updateChatNavAnchorFromCurrent === 'function') updateChatNavAnchorFromCurrent();
   }
   requestScan();
+  if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
   if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
 }, 1200);
+
+// Evaluación periódica 24/7 de Pre-Alertas SLA (22m / 50m / 1h20 / 1h45)
+setInterval(() => {
+  if (isExtensionValid() && typeof evaluateSlaPreAlerts === 'function') {
+    evaluateSlaPreAlerts();
+  }
+}, 20000);
+
+// Precarga periódica en backend de ventana amplia SLA (hasta 350 chats abiertos asignados) cada 5 minutos
+setInterval(() => {
+  if (isExtensionValid() && !document.hidden && typeof triggerSlaInboxWindowPreload === 'function') {
+    triggerSlaInboxWindowPreload(350, false);
+  }
+}, 5 * 60 * 1000);
 
 setInterval(() => {
   if (isExtensionValid()) {
@@ -257,4 +301,28 @@ loadStoredData().then(() => {
       triggerVpsActivitySync(true);
     }
   }, 2200);
+  setTimeout(() => {
+    if (isExtensionValid() && typeof triggerSlaInboxWindowPreload === 'function') {
+      triggerSlaInboxWindowPreload(350, false).then((res) => {
+        if (res && res.reason === 'auth_not_ready') {
+          setTimeout(() => {
+            if (isExtensionValid() && typeof triggerSlaInboxWindowPreload === 'function') {
+              triggerSlaInboxWindowPreload(350, true).then(() => {
+                if (isExtensionValid() && typeof evaluateSlaPreAlerts === 'function') evaluateSlaPreAlerts();
+              }).catch(() => {});
+            }
+          }, 2600);
+          return;
+        }
+        if (isExtensionValid() && typeof evaluateSlaPreAlerts === 'function') {
+          evaluateSlaPreAlerts();
+        }
+      }).catch(() => {});
+    }
+  }, 3500);
+  setTimeout(() => {
+    if (isExtensionValid() && typeof evaluateSlaPreAlerts === 'function') {
+      evaluateSlaPreAlerts();
+    }
+  }, 6000);
 });

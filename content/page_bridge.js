@@ -270,23 +270,28 @@
     } catch (e) { }
   }
 
-  function findAdvisorUserId(obj) {
+  function findAdvisorUserId(obj, markVerified = false) {
     if (!obj || typeof obj !== 'object') return;
     if (Array.isArray(obj)) {
-      obj.forEach(findAdvisorUserId);
+      if (!markVerified) obj.forEach(item => findAdvisorUserId(item, false));
       return;
     }
-    const name = obj.name || obj.displayName || obj.fullName || obj.firstName;
-    if (typeof name === 'string' && (name.toLowerCase().includes('daniela') || name.toLowerCase().includes('diego'))) {
-      const id = obj.id || obj._id || obj.userId || obj.user_id;
-      if (id) {
-        apiSession.userId = String(id);
-        apiSession.userName = name;
-        console.log(`👤 [RespondRadar API] ID de usuario detectado: ${apiSession.userName} (${apiSession.userId})`);
+    const name = obj.displayName || obj.name || obj.fullName || [obj.firstName, obj.lastName].filter(Boolean).join(' ').trim();
+    const id = obj.id || obj._id || obj.userId || obj.user_id;
+    const looksTargetName = typeof name === 'string' && (name.toLowerCase().includes('daniela') || name.toLowerCase().includes('diego'));
+    if (id && !String(id).includes('|') && (markVerified || looksTargetName)) {
+      const uidStr = String(id).trim();
+      apiSession.userId = uidStr;
+      if (name) apiSession.userName = String(name).trim();
+      if (markVerified && !apiSession.verifiedUserId) {
+        apiSession.verifiedUserId = uidStr;
+        if (name) apiSession.verifiedUserName = String(name).trim();
       }
+      console.log(`👤 [RespondRadar API] ID de usuario detectado: ${apiSession.userName} (${apiSession.userId})`);
+      if (markVerified) return;
     }
     for (const k in obj) {
-      if (typeof obj[k] === 'object') findAdvisorUserId(obj[k]);
+      if (typeof obj[k] === 'object') findAdvisorUserId(obj[k], markVerified);
     }
   }
 
@@ -425,6 +430,668 @@
     }
   }
 
+  // =========================================================================
+  // SLA PRE-ALERTS BRIDGE HELPERS (MULTI-CUENTA SEGURO, HASTA 4 DÍAS)
+  // =========================================================================
+  function getVerifiedSlaUserIdentityBridge() {
+    try {
+      if (typeof refreshLoggedUserFromApp === 'function') refreshLoggedUserFromApp(false);
+    } catch (e) {}
+    return {
+      uid: String(apiSession.verifiedUserId || '').trim(),
+      name: String(apiSession.verifiedUserName || '').trim()
+    };
+  }
+
+  function isSelfIdentityForSlaBridge(text) {
+    if (!text) return false;
+    const s = String(text).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    const { name: verifiedName } = getVerifiedSlaUserIdentityBridge();
+    const selfName = String(verifiedName || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    if (!selfName) return false;
+    if (s === selfName || s.includes(selfName)) return true;
+    const tokens = selfName.split(/\s+/).filter(Boolean);
+    const selfFirst = tokens[0] || '';
+    const selfLast = tokens[tokens.length - 1] || '';
+    if (selfFirst.length >= 4 && s.includes(selfFirst)) {
+      if (tokens.length >= 2 && selfLast.length >= 3) {
+        const knownOtherLast = /\b(moya|tacuri|montano|reynoso|sibaja|lamar|vega|acevedo|avivar|fogel|rojas|perez|lopez|garcia)\b/.exec(s);
+        if (knownOtherLast && knownOtherLast[1] !== selfLast) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function extractContactIdFromSendUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    const m = url.match(/\/(?:contact|contacts|conversation|conversations|inbox)\/(\d+)/i);
+    return m && m[1] ? String(m[1]) : '';
+  }
+
+  function isOutgoingMessageSendCandidate(url, method, bodyStr) {
+    if (!url || typeof url !== 'string') return false;
+    const upperMethod = String(method || 'GET').toUpperCase();
+    if (upperMethod !== 'POST' && upperMethod !== 'PUT') return false;
+    const lowerUrl = url.toLowerCase();
+    if (
+      lowerUrl.includes('127.0.0.1:4848') ||
+      lowerUrl.includes('localhost:4848') ||
+      lowerUrl.includes('firebaseio.com') ||
+      lowerUrl.includes('/typing') ||
+      lowerUrl.includes('/read') ||
+      lowerUrl.includes('/seen')
+    ) {
+      return false;
+    }
+    if (
+      lowerUrl.includes('/message/send') ||
+      (lowerUrl.includes('/messaging/') && lowerUrl.includes('/message')) ||
+      lowerUrl.includes('sendmessage') ||
+      /\/(?:contact|contacts|conversation|conversations)\/\d+\/messages?\b/i.test(lowerUrl)
+    ) {
+      return true;
+    }
+    if (lowerUrl.includes('/graphql') && typeof bodyStr === 'string' && /sendmessage/i.test(bodyStr)) {
+      return true;
+    }
+    return false;
+  }
+
+  let syncedSlaApiSnippetsBridge = [];
+  const emittedLearnedApiSnippetsBridge = new Set();
+  const contactHumanSlaCache = new Map();
+  const _slaDeepAuditCache = new Map();
+  const myOwnedContactIdsBridge = new Set();
+  let _ownedIdsLoadedForUid = '';
+  let _ownedIdsPersistTimer = null;
+  let _capturedInboxEpsForUid = '';
+  let capturedInboxListEndpoint = null;
+  let capturedUnrepliedMineEndpoint = null;
+  let capturedMessageListEndpoint = null;
+  let _slaPreloadInFlight = false;
+  let _slaBootBufferedWaiting = new Map();
+  let _slaBootBufferedCleared = new Set();
+  let _slaBootScannedCount = 0;
+
+  function ensureCapturedInboxEndpointForUidBridge(uidOverride = '') {
+    const uid = String(uidOverride || getVerifiedSlaUserIdentityBridge().uid || '').trim();
+    if (!uid || uid === _capturedInboxEpsForUid) return;
+    if (_capturedInboxEpsForUid && _capturedInboxEpsForUid !== uid) {
+      capturedInboxListEndpoint = null;
+      capturedUnrepliedMineEndpoint = null;
+      contactHumanSlaCache.clear();
+      _slaDeepAuditCache.clear();
+      _slaBootBufferedWaiting.clear();
+      _slaBootBufferedCleared.clear();
+      _slaBootScannedCount = 0;
+    }
+    _capturedInboxEpsForUid = uid;
+    try {
+      const rawInboxEp = localStorage.getItem(`__radar_inbox_list_ep_v2_${uid}`);
+      if (rawInboxEp) {
+        const parsedEp = JSON.parse(rawInboxEp);
+        if (parsedEp && parsedEp.url && parsedEp.assumeMineWhenOmitted === true) capturedInboxListEndpoint = parsedEp;
+      }
+      const rawUnrepEp = localStorage.getItem(`__radar_unreplied_ep_v2_${uid}`);
+      if (rawUnrepEp) {
+        const parsedUnrep = JSON.parse(rawUnrepEp);
+        if (parsedUnrep && parsedUnrep.url) capturedUnrepliedMineEndpoint = parsedUnrep;
+      }
+    } catch (e) {}
+  }
+
+  try {
+    const rawMsgEp = localStorage.getItem('__radar_msg_list_ep_v1');
+    if (rawMsgEp) {
+      const parsedMsgEp = JSON.parse(rawMsgEp);
+      if (parsedMsgEp && parsedMsgEp.url) capturedMessageListEndpoint = parsedMsgEp;
+    }
+    const initUid = getVerifiedSlaUserIdentityBridge().uid;
+    if (initUid) ensureCapturedInboxEndpointForUidBridge(initUid);
+  } catch (e) {}
+
+  function getOwnedIdsStorageKeyBridge() {
+    const uid = getVerifiedSlaUserIdentityBridge().uid || 'unverified';
+    return `__radar_my_contact_ids_v1_${uid}`;
+  }
+
+  function ensureOwnedIdsLoadedForCurrentUserBridge() {
+    const uid = getVerifiedSlaUserIdentityBridge().uid || 'unverified';
+    if (_ownedIdsLoadedForUid === uid) return;
+    _ownedIdsLoadedForUid = uid;
+    myOwnedContactIdsBridge.clear();
+    if (uid === 'unverified') return;
+    try {
+      const rawOwned = localStorage.getItem(getOwnedIdsStorageKeyBridge());
+      if (rawOwned) {
+        const arr = JSON.parse(rawOwned);
+        if (Array.isArray(arr)) {
+          arr.slice(-400).forEach(id => { if (id) myOwnedContactIdsBridge.add(String(id)); });
+        }
+      }
+    } catch (e) {}
+  }
+
+  ensureOwnedIdsLoadedForCurrentUserBridge();
+
+  function rememberOwnedContactIdBridge(contactId) {
+    if (!getVerifiedSlaUserIdentityBridge().uid) return;
+    ensureOwnedIdsLoadedForCurrentUserBridge();
+    const cId = String(contactId || '').trim();
+    if (!cId || !/^\d+$/.test(cId)) return;
+    if (myOwnedContactIdsBridge.has(cId)) {
+      myOwnedContactIdsBridge.delete(cId);
+      myOwnedContactIdsBridge.add(cId);
+      return;
+    }
+    myOwnedContactIdsBridge.add(cId);
+    while (myOwnedContactIdsBridge.size > 400) {
+      const oldest = myOwnedContactIdsBridge.values().next().value;
+      if (oldest === undefined) break;
+      myOwnedContactIdsBridge.delete(oldest);
+    }
+    if (!_ownedIdsPersistTimer) {
+      _ownedIdsPersistTimer = setTimeout(() => {
+        _ownedIdsPersistTimer = null;
+        try {
+          localStorage.setItem(getOwnedIdsStorageKeyBridge(), JSON.stringify(Array.from(myOwnedContactIdsBridge)));
+        } catch (e) {}
+      }, 2000);
+    }
+  }
+
+  function forgetOwnedContactIdBridge(contactId) {
+    if (!getVerifiedSlaUserIdentityBridge().uid) return;
+    ensureOwnedIdsLoadedForCurrentUserBridge();
+    const cId = String(contactId || '').trim();
+    if (!cId) return;
+    if (myOwnedContactIdsBridge.delete(cId) && !_ownedIdsPersistTimer) {
+      _ownedIdsPersistTimer = setTimeout(() => {
+        _ownedIdsPersistTimer = null;
+        try {
+          localStorage.setItem(getOwnedIdsStorageKeyBridge(), JSON.stringify(Array.from(myOwnedContactIdsBridge)));
+        } catch (e) {}
+      }, 2000);
+    }
+  }
+
+  let slaPreAlertsEnabledBridge = true;
+  try {
+    const rawSlaEn = localStorage.getItem('__radar_sla_enabled');
+    if (rawSlaEn === '0' || rawSlaEn === 'false') slaPreAlertsEnabledBridge = false;
+  } catch (e) {}
+
+  window.addEventListener('RADAR_SET_SLA_PREALERTS_ENABLED', (e) => {
+    slaPreAlertsEnabledBridge = e.detail?.enabled !== false;
+    if (!slaPreAlertsEnabledBridge) {
+      _slaBootBufferedWaiting.clear();
+      _slaBootBufferedCleared.clear();
+    }
+  });
+
+  const SLA_META_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+  const SLA_MAX_LOOKBACK_BRIDGE_MS = 4 * 24 * 60 * 60 * 1000;
+  const _slaClosedWindowByContactBridge = new Map();
+
+  function markClosedMessagingWindowBridge(contactId, lastIncomingMs = 0) {
+    const cId = String(contactId || '').trim();
+    if (!cId) return;
+    const prev = _slaClosedWindowByContactBridge.get(cId);
+    const tsIn = Number(lastIncomingMs) || 0;
+    _slaClosedWindowByContactBridge.set(cId, {
+      markedAtMs: Date.now(),
+      lastIncomingMsAtMark: Math.max(prev?.lastIncomingMsAtMark || 0, tsIn)
+    });
+    if (_slaClosedWindowByContactBridge.size > 600) {
+      const oldestKey = _slaClosedWindowByContactBridge.keys().next().value;
+      if (oldestKey) _slaClosedWindowByContactBridge.delete(oldestKey);
+    }
+  }
+
+  function clearClosedMessagingWindowBridge(contactId, newIncomingMs = 0) {
+    const cId = String(contactId || '').trim();
+    if (!cId) return;
+    const prev = _slaClosedWindowByContactBridge.get(cId);
+    if (!prev) return;
+    const tsIn = Number(newIncomingMs) || 0;
+    if (!tsIn || tsIn > (prev.lastIncomingMsAtMark || 0) + 1500) {
+      _slaClosedWindowByContactBridge.delete(cId);
+    }
+  }
+
+  function isMessagingWindowClosedForSlaBridge({ contactId = '', contactObj = null, convObj = null, lastIncomingMs = 0 } = {}) {
+    const cId = String(contactId || '').trim();
+    const now = Date.now();
+    const tsIn = Number(lastIncomingMs) || 0;
+
+    if (tsIn > 0 && Number.isFinite(tsIn) && (now - tsIn) >= SLA_META_WINDOW_MS) {
+      markClosedMessagingWindowBridge(cId, tsIn);
+      return true;
+    }
+
+    const explicitClosedBool = Boolean(
+      convObj?.isMessagingWindowClosed ||
+      convObj?.messagingWindowClosed ||
+      convObj?.windowClosed ||
+      convObj?.isWindowClosed ||
+      convObj?.replyWindowClosed ||
+      contactObj?.isMessagingWindowClosed ||
+      contactObj?.messagingWindowClosed ||
+      contactObj?.windowClosed ||
+      contactObj?.isWindowClosed ||
+      convObj?.canReply === false ||
+      convObj?.canSendMessage === false ||
+      convObj?.allowReply === false ||
+      convObj?.isAllowedToSendMessage === false ||
+      contactObj?.canReply === false ||
+      contactObj?.canSendMessage === false ||
+      contactObj?.allowReply === false ||
+      contactObj?.isAllowedToSendMessage === false
+    );
+    if (explicitClosedBool) {
+      markClosedMessagingWindowBridge(cId, tsIn || now);
+      return true;
+    }
+
+    const winStatus = String(
+      convObj?.messagingWindowStatus ||
+      convObj?.windowStatus ||
+      convObj?.messagingWindow?.status ||
+      convObj?.replyWindow?.status ||
+      contactObj?.messagingWindowStatus ||
+      contactObj?.windowStatus ||
+      contactObj?.messagingWindow?.status ||
+      ''
+    ).toLowerCase().trim();
+    if (winStatus === 'closed' || winStatus === 'expired' || winStatus === 'cerrada') {
+      markClosedMessagingWindowBridge(cId, tsIn || now);
+      return true;
+    }
+
+    const expMs = parseTimestampMs(
+      convObj?.windowExpiresAt ||
+      convObj?.messagingWindowExpiresAt ||
+      convObj?.messaging_window_expires_at ||
+      convObj?.replyWindowExpiresAt ||
+      convObj?.metaWindowExpiresAt ||
+      convObj?.messagingWindow?.expiresAt ||
+      convObj?.replyWindow?.expiresAt ||
+      contactObj?.windowExpiresAt ||
+      contactObj?.messagingWindowExpiresAt ||
+      contactObj?.messaging_window_expires_at ||
+      contactObj?.replyWindowExpiresAt ||
+      contactObj?.metaWindowExpiresAt ||
+      contactObj?.messagingWindow?.expiresAt
+    );
+    if (expMs && expMs <= now) {
+      markClosedMessagingWindowBridge(cId, tsIn || now);
+      return true;
+    }
+
+    if (cId) {
+      const marked = _slaClosedWindowByContactBridge.get(cId);
+      if (marked) {
+        if (tsIn && tsIn > (marked.lastIncomingMsAtMark || 0) + 1500) {
+          _slaClosedWindowByContactBridge.delete(cId);
+        } else if ((now - (marked.markedAtMs || 0)) < 24 * 60 * 60 * 1000) {
+          return true;
+        } else {
+          _slaClosedWindowByContactBridge.delete(cId);
+        }
+      }
+    }
+    return false;
+  }
+
+  window.addEventListener('RADAR_SLA_REMEMBER_OWNED_IDS', (e) => {
+    const ids = e.detail?.ids;
+    if (Array.isArray(ids)) {
+      ids.forEach(id => rememberOwnedContactIdBridge(id));
+    }
+  });
+
+  window.addEventListener('RADAR_SLA_MARK_WINDOW_CLOSED', (e) => {
+    const cId = String(e.detail?.contactId || '').trim();
+    const lastInMs = Number(e.detail?.lastIncomingMs) || 0;
+    if (cId) {
+      markClosedMessagingWindowBridge(cId, lastInMs || Date.now());
+      _slaDeepAuditCache.delete(cId);
+    }
+  });
+
+  const SLA_API_WAIT_APOLOGY_PATTERNS_BRIDGE = [
+    /que locura de dia.*(?:perdona|disculpa|demora|espera|respondo|contesto)/i,
+    /que dia tan loco.*(?:perdona|disculpa|demora|espera|respondo|contesto)/i,
+    /(?:perdona|disculpa|perdon por)\s+la\s+(?:demora|espera).*(?:ahorita|en breve|en un momento|en unos minutos|enseguida|con calma|ya casi|ahora)\s+te\s+(?:respondo|contesto)/i,
+    /(?:perdona|disculpa|perdon por)\s+la\s+(?:demora|espera).*(?:te\s+(?:respondo|contesto)\s+con\s+calma)/i,
+    /(?:perdona|disculpa|perdon|disculpame)\s+(?:por\s+)?la\s+(?:demora|espera|tardanza)\b/i,
+    /ahorita\s+te\s+respondo\s+con\s+calma/i,
+    /en\s+(?:breve|un momento|unos minutos)\s+te\s+(?:respondo|contesto)\s+con\s+calma/i
+  ];
+
+  const SLA_API_FOLLOWUP_PATTERNS_BRIDGE = [
+    /pudiste\s+(?:ver|revisar)\s+lo\s+que\s+te\b/i,
+    /si\s+te\s+quedo\s+alguna\s+duda[,.\s]*dime\s+y\s+te\s+la\s+resuelvo/i,
+    /\bme\s+quedan\s+\d+\s+plazas\b/i,
+    /si\s+no\s+la\s+vas\s+a\s+querer\s+dimelo.*otra\s+persona/i,
+    /te\s+escribo\s+de\s+nuevo\s+por\s+si\s+(?:no\s+viste|se\s+te\s+paso)/i
+  ];
+
+  function normalizeSlaApiSnippetBridge(rawText) {
+    if (!rawText || typeof rawText !== 'string') return '';
+    return rawText
+      .replace(/^[↙↗↖↘▲▼►◄¡¿"'«»\s]+/, '')
+      .replace(/^(?:tú|tu|you)\s*:\s*/i, '')
+      .replace(/\.{2,}\s*$/, '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ')
+      .toLowerCase()
+      .replace(/^(?:ey|hey|hola|buenas)[!,\s]+[a-záéíóúñ]{2,20}[,!.\s]+/i, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function classifyAutomatedApiMessageBridge(rawText) {
+    const norm = normalizeSlaApiSnippetBridge(rawText);
+    if (!norm || norm.length < 14) return null;
+    for (const rgx of SLA_API_FOLLOWUP_PATTERNS_BRIDGE) {
+      if (rgx.test(norm)) return 'api_followup';
+    }
+    for (const rgx of SLA_API_WAIT_APOLOGY_PATTERNS_BRIDGE) {
+      if (rgx.test(norm)) return 'wait_apology';
+    }
+    for (const item of syncedSlaApiSnippetsBridge) {
+      if (!item || item.kind !== 'wait_apology' || !item.norm || item.norm.length < 18) continue;
+      if (norm === item.norm || norm.includes(item.norm) || (norm.length >= 22 && item.norm.startsWith(norm))) {
+        return 'wait_apology';
+      }
+    }
+    return null;
+  }
+
+  window.addEventListener('RADAR_SYNC_SLA_API_SNIPPETS', (e) => {
+    const arr = e.detail?.snippets;
+    if (Array.isArray(arr)) {
+      syncedSlaApiSnippetsBridge = arr.filter(x => x && x.kind === 'wait_apology' && typeof x.norm === 'string' && x.norm.length >= 18).slice(0, 60);
+    }
+  });
+
+  function extractMessageTextBridge(msgObj) {
+    if (!msgObj || typeof msgObj !== 'object') return '';
+    return String(
+      msgObj.text ||
+      msgObj.content ||
+      msgObj.message?.text ||
+      msgObj.message?.content ||
+      msgObj.payload?.message?.text ||
+      msgObj.payload?.message?.content ||
+      msgObj.payload?.text ||
+      ''
+    ).trim();
+  }
+
+  function hasConfirmedHumanSenderBridge(msgObj) {
+    if (!msgObj || typeof msgObj !== 'object') return false;
+    const traffic = String(msgObj.traffic || msgObj.direction || '').toLowerCase().trim();
+    if (traffic !== 'outgoing' && msgObj.isOutgoing !== true) return false;
+    if (isMessageObjFromApiOrBotBridge(msgObj)) return false;
+    const senderObj = msgObj.sender || msgObj.payload?.sender || msgObj.message?.sender || {};
+    const src = String(
+      msgObj.source ||
+      msgObj.payload?.source ||
+      msgObj.message?.source ||
+      senderObj.source ||
+      senderObj.type ||
+      senderObj.role ||
+      ''
+    ).toLowerCase().trim();
+    const senderUid = String(senderObj.userId || senderObj.id || msgObj.userId || '').trim();
+    return Boolean(senderUid || ['user', 'web', 'mobile', 'app', 'agent', 'human'].includes(src));
+  }
+
+  function isMessageObjFromApiOrBotBridge(msgObj) {
+    if (!msgObj || typeof msgObj !== 'object') return false;
+    const senderObj = msgObj.sender || msgObj.payload?.sender || msgObj.message?.sender || {};
+    const src = String(
+      msgObj.source ||
+      msgObj.payload?.source ||
+      msgObj.message?.source ||
+      msgObj.origin ||
+      senderObj.source ||
+      senderObj.type ||
+      senderObj.role ||
+      ''
+    ).toLowerCase().trim();
+    const senderUid = String(senderObj.userId || senderObj.id || msgObj.userId || '').trim();
+    const txt = extractMessageTextBridge(msgObj);
+    if (classifyAutomatedApiMessageBridge(txt)) return true;
+    if (
+      src.includes('workflow') ||
+      src.includes('bot') ||
+      src.includes('api') ||
+      src.includes('automation') ||
+      src.includes('ai') ||
+      src.includes('broadcast') ||
+      src.includes('system') ||
+      src.includes('webhook') ||
+      src.includes('integration') ||
+      msgObj.isBot ||
+      msgObj.automated ||
+      senderObj.isBot ||
+      msgObj.workflowId ||
+      msgObj.payload?.workflowId ||
+      msgObj.automationId ||
+      msgObj.payload?.automationId ||
+      msgObj.triggerId ||
+      msgObj.broadcastId ||
+      msgObj.payload?.broadcastId
+    ) {
+      return true;
+    }
+    if (src && !['user', 'web', 'mobile', 'app', 'agent', 'human', 'message'].includes(src) && !senderUid) {
+      return true;
+    }
+    return false;
+  }
+
+  function updateContactHumanSlaCache(contactId, patch) {
+    const cId = String(contactId || '').trim();
+    if (!cId) return null;
+    const prev = contactHumanSlaCache.get(cId) || {
+      lastIncomingMs: 0,
+      firstUnrepliedIncomingMs: 0,
+      lastHumanOutgoingMs: 0,
+      lastApiOutgoingMs: 0,
+      lastApiKind: '',
+      hasFetchedMessageList: false,
+      updatedAt: 0
+    };
+    const nextHumanOut = Math.max(prev.lastHumanOutgoingMs || 0, Number(patch.lastHumanOutgoingMs) || 0);
+    const nextLastIn = Math.max(prev.lastIncomingMs || 0, Number(patch.lastIncomingMs) || 0);
+    let nextFirstUnreplied = Number(patch.firstUnrepliedIncomingMs) || prev.firstUnrepliedIncomingMs || 0;
+    if (patch.firstUnrepliedIncomingMs === 0) {
+      nextFirstUnreplied = 0;
+    } else if (nextHumanOut >= nextLastIn) {
+      nextFirstUnreplied = 0;
+    } else if (!nextFirstUnreplied && nextLastIn > nextHumanOut) {
+      nextFirstUnreplied = nextLastIn;
+    }
+    const next = {
+      lastIncomingMs: nextLastIn,
+      firstUnrepliedIncomingMs: nextFirstUnreplied,
+      lastHumanOutgoingMs: nextHumanOut,
+      lastApiOutgoingMs: Math.max(prev.lastApiOutgoingMs || 0, Number(patch.lastApiOutgoingMs) || 0),
+      lastApiKind: patch.lastApiKind || prev.lastApiKind || '',
+      hasFetchedMessageList: Boolean(patch.hasFetchedMessageList || prev.hasFetchedMessageList),
+      updatedAt: Date.now()
+    };
+    contactHumanSlaCache.set(cId, next);
+    if (contactHumanSlaCache.size > 600) {
+      const oldestKey = contactHumanSlaCache.keys().next().value;
+      if (oldestKey) contactHumanSlaCache.delete(oldestKey);
+    }
+    return next;
+  }
+
+  function emitSlaOutgoingSeenBridge(contactId) {
+    const cleanId = String(contactId || '').trim();
+    if (!cleanId) return;
+    rememberOwnedContactIdBridge(cleanId);
+    updateContactHumanSlaCache(cleanId, { lastHumanOutgoingMs: Date.now(), firstUnrepliedIncomingMs: 0 });
+    window.dispatchEvent(new CustomEvent('RADAR_SLA_OUTGOING_SEEN', {
+      detail: { contactId: cleanId, ts: Date.now(), accountUid: getVerifiedSlaUserIdentityBridge().uid }
+    }));
+  }
+
+  function emitSlaApiOutgoingSeenBridge(contactId, text = '', extra = {}) {
+    const cleanId = String(contactId || '').trim();
+    const cleanText = String(text || '').trim();
+    const kind = extra.kind || classifyAutomatedApiMessageBridge(cleanText) || 'api_learned';
+    if (cleanId) {
+      updateContactHumanSlaCache(cleanId, { lastApiOutgoingMs: Number(extra.msgMs) || Date.now(), lastApiKind: kind });
+    }
+    if (!cleanId && !cleanText) return;
+    if (extra.passiveLearnOnly) {
+      const norm = normalizeSlaApiSnippetBridge(cleanText);
+      if (!norm || norm.length < 18 || emittedLearnedApiSnippetsBridge.has(norm)) return;
+      emittedLearnedApiSnippetsBridge.add(norm);
+      if (emittedLearnedApiSnippetsBridge.size > 200) emittedLearnedApiSnippetsBridge.clear();
+    }
+    window.dispatchEvent(new CustomEvent('RADAR_SLA_API_OUTGOING_SEEN', {
+      detail: {
+        contactId: cleanId,
+        text: cleanText,
+        kind,
+        senderSource: extra.senderSource || 'api',
+        isMineAssignee: Boolean(extra.isMineAssignee),
+        isOtherHumanAssignee: Boolean(extra.isOtherHumanAssignee),
+        accountUid: getVerifiedSlaUserIdentityBridge().uid,
+        createdAt: extra.createdAt || new Date().toISOString(),
+        passiveLearnOnly: Boolean(extra.passiveLearnOnly),
+        ts: Date.now()
+      }
+    }));
+  }
+
+  function recordContactMessageListForSla(rawList, fallbackContactId = '') {
+    if (!Array.isArray(rawList) || rawList.length === 0) return null;
+    const msgsByContact = new Map();
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const itemType = String(item.type || item.messageType || '').toLowerCase();
+      if (itemType.includes('comment') || itemType.includes('note') || itemType.includes('activity') || itemType.includes('event')) continue;
+      let traffic = String(item.traffic || item.direction || '').toLowerCase().trim();
+      if (traffic === 'in' || traffic === 'inbound' || item.isIncoming === true) traffic = 'incoming';
+      if (traffic === 'out' || traffic === 'outbound' || item.isOutgoing === true) traffic = 'outgoing';
+      if (traffic !== 'incoming' && traffic !== 'outgoing') continue;
+      const cId = String(item.contactId || item.payload?.contactId || fallbackContactId || '').trim();
+      if (!cId) continue;
+      const tsMs = parseTimestampMs(item.createdAt || item.timestamp || item.sentAt || item.message?.createdAt || item.payload?.message?.createdAt);
+      if (!tsMs) continue;
+      if (!msgsByContact.has(cId)) msgsByContact.set(cId, []);
+      msgsByContact.get(cId).push({ item, traffic, tsMs });
+    }
+    let targetSummary = null;
+    msgsByContact.forEach((arr, cId) => {
+      arr.sort((a, b) => a.tsMs - b.tsMs);
+      let lastIncomingMs = 0;
+      let lastHumanOutgoingMs = 0;
+      let lastApiOutgoingMs = 0;
+      let lastApiKind = '';
+      for (const entry of arr) {
+        if (entry.traffic === 'incoming') {
+          if (entry.tsMs > lastIncomingMs) lastIncomingMs = entry.tsMs;
+        } else {
+          const msgText = extractMessageTextBridge(entry.item);
+          const apiKind = classifyAutomatedApiMessageBridge(msgText);
+          if (apiKind === 'wait_apology') {
+            if (entry.tsMs >= lastApiOutgoingMs) {
+              lastApiOutgoingMs = entry.tsMs;
+              lastApiKind = 'wait_apology';
+            }
+            if (msgText) {
+              emitSlaApiOutgoingSeenBridge(cId, msgText, { kind: 'wait_apology', msgMs: entry.tsMs, passiveLearnOnly: true });
+            }
+          } else if (entry.tsMs > lastHumanOutgoingMs) {
+            lastHumanOutgoingMs = entry.tsMs;
+          }
+        }
+      }
+      let firstUnrepliedIncomingMs = 0;
+      if (lastIncomingMs > lastHumanOutgoingMs) {
+        for (const entry of arr) {
+          if (entry.traffic === 'incoming' && entry.tsMs > lastHumanOutgoingMs) {
+            firstUnrepliedIncomingMs = entry.tsMs;
+            break;
+          }
+        }
+      }
+      const updated = updateContactHumanSlaCache(cId, {
+        lastIncomingMs,
+        firstUnrepliedIncomingMs,
+        lastHumanOutgoingMs,
+        lastApiOutgoingMs,
+        lastApiKind,
+        hasFetchedMessageList: true
+      });
+      if (fallbackContactId && cId === String(fallbackContactId)) targetSummary = updated;
+    });
+    return targetSummary || (fallbackContactId ? contactHumanSlaCache.get(String(fallbackContactId)) || null : null);
+  }
+
+  function emitSlaConvClosedBridge(contactId, reason = 'http_close') {
+    const cleanId = String(contactId || '').trim();
+    if (!cleanId) return;
+    window.dispatchEvent(new CustomEvent('RADAR_SOCKET_CONV_CLOSED', {
+      detail: { contactId: cleanId, actType: reason }
+    }));
+  }
+
+  function isCloseConversationRequestCandidate(url, method, bodyStr) {
+    if (!url || typeof url !== 'string') return false;
+    const upperMethod = String(method || 'GET').toUpperCase();
+    if (upperMethod !== 'POST' && upperMethod !== 'PUT' && upperMethod !== 'PATCH') return false;
+    const lowerUrl = url.toLowerCase();
+    if (lowerUrl.includes('127.0.0.1:4848') || lowerUrl.includes('localhost:4848') || lowerUrl.includes('firebaseio.com')) {
+      return false;
+    }
+    if (lowerUrl.includes('/close') || lowerUrl.includes('closeconversation') || lowerUrl.includes('/mark-done')) {
+      return true;
+    }
+    if (typeof bodyStr === 'string' && /closeconversation|"status"\s*:\s*"(?:closed|done|resolved)"|"isclosed"\s*:\s*true/i.test(bodyStr)) {
+      return true;
+    }
+    return false;
+  }
+
+  function extractContactIdFromHttpPayload(bodyStr, resJson, url, fallbackUrl) {
+    const parseId = (obj) => obj && (obj.contactId || obj.payload?.contactId || obj.conversationId || obj.data?.contactId || obj.variables?.contactId);
+    let cId = parseId(resJson?.data || resJson);
+    if (!cId && typeof bodyStr === 'string') {
+      try {
+        cId = parseId(JSON.parse(bodyStr));
+      } catch (e) {}
+    }
+    return String(cId || extractContactIdFromSendUrl(url) || extractContactIdFromSendUrl(fallbackUrl) || '').trim();
+  }
+
+  function handleOutgoingSlaHttpSend(url, fallbackContact, rawBodyStr = '', resJson = null) {
+    const sentContactId = extractContactIdFromHttpPayload(rawBodyStr, resJson, url, fallbackContact);
+    let isAutomatedReq = false;
+    if (typeof rawBodyStr === 'string' && rawBodyStr) {
+      try {
+        const parsed = JSON.parse(rawBodyStr);
+        isAutomatedReq = isMessageObjFromApiOrBotBridge(parsed);
+      } catch (e) {}
+    }
+    if (sentContactId && !isAutomatedReq) {
+      emitSlaOutgoingSeenBridge(sentContactId);
+    }
+  }
+
   // Filtro de Telemetría y Analytics de Terceros de Respond.io (Se silencian en 0ms mientras el Modo Turbo está activo)
   const TELEMETRY_URL_REGEX = /(?:api\.segment\.io|cdn\.segment\.com|sentry\.io|ingest\.sentry\.io|browser-intake-datadoghq|datadoghq\.com|amplitude\.com|pendo\.io|hotjar\.com|clarity\.ms|mixpanel\.com|fullstory\.com|logrocket\.io|intercom\.io|google-analytics\.com|googletagmanager\.com|analytics\.google\.com)/i;
   function isThirdPartyTelemetryUrl(url) {
@@ -441,25 +1108,65 @@
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }
 
+    const method = (init?.method || (typeof resource === 'object' ? resource?.method : 'GET')) || 'GET';
+    const body = init?.body || (typeof resource === 'object' ? resource?.body : null);
+    const bodyStr = typeof body === 'string' ? body : null;
+    const isOutgoingSendReq = isOutgoingMessageSendCandidate(url, method, bodyStr);
+    const isCloseConvReq = !isOutgoingSendReq && isCloseConversationRequestCandidate(url, method, bodyStr);
+    const fallbackContactAtSend = (isOutgoingSendReq || isCloseConvReq) ? extractContactIdFromSendUrl(window.location.href) : '';
+
     try {
       // Mientras el Modo Turbo está activo y ya tenemos token, solo inspeccionar si es una ruta relevante de Respond.io
-      const rawBody = init?.body || (typeof resource === 'object' ? resource?.body : null);
-      const rawBodyStr = typeof rawBody === 'string' ? rawBody : null;
       const lowerFetchUrl = String(url || '').toLowerCase();
-      if (!isFlashApartadorActive || !apiSession.token || lowerFetchUrl.includes('/assign') || lowerFetchUrl.includes('/message') || lowerFetchUrl.includes('/takeover') || /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(lowerFetchUrl) || (rawBodyStr && /"tags?"|"tagnames?"|"tagids?"|"tag_ids?"|"pausa"/i.test(rawBodyStr))) {
-        const method = (init?.method || (typeof resource === 'object' ? resource?.method : 'GET')) || 'GET';
+      if (!isFlashApartadorActive || !apiSession.token || lowerFetchUrl.includes('/assign') || lowerFetchUrl.includes('/message') || lowerFetchUrl.includes('/takeover') || /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(lowerFetchUrl) || (bodyStr && /"tags?"|"tagnames?"|"tagids?"|"tag_ids?"|"pausa"/i.test(bodyStr))) {
         const headers = extractHeaders(init?.headers || (typeof resource === 'object' ? resource?.headers : null));
-        analyzeNetworkRequest(url, method, headers, rawBodyStr);
+        analyzeNetworkRequest(url, method, headers, bodyStr);
       }
     } catch (e) { }
 
     const response = await originalFetch.apply(this, arguments);
 
+    if (isOutgoingSendReq && response && response.ok) {
+      try {
+        response.clone().json().then((resJson) => {
+          handleOutgoingSlaHttpSend(url, fallbackContactAtSend, bodyStr, resJson);
+        }).catch(() => {
+          handleOutgoingSlaHttpSend(url, fallbackContactAtSend, bodyStr, null);
+        });
+      } catch (e) {
+        handleOutgoingSlaHttpSend(url, fallbackContactAtSend, bodyStr, null);
+      }
+    } else if (isCloseConvReq && response && response.ok) {
+      try {
+        response.clone().json().then((resJson) => {
+          emitSlaConvClosedBridge(extractContactIdFromHttpPayload(bodyStr, resJson, url, fallbackContactAtSend), 'fetch_close');
+        }).catch(() => {
+          emitSlaConvClosedBridge(extractContactIdFromHttpPayload(bodyStr, null, url, fallbackContactAtSend), 'fetch_close');
+        });
+      } catch (e) {
+        emitSlaConvClosedBridge(extractContactIdFromHttpPayload(bodyStr, null, url, fallbackContactAtSend), 'fetch_close');
+      }
+    } else if (!isFlashApartadorActive && response && response.ok && String(method || 'GET').toUpperCase() === 'GET') {
+      const lowerGetUrl = String(url || '').toLowerCase();
+      if (
+        (lowerGetUrl.includes('/message') || lowerGetUrl.includes('/messaging/ajax')) &&
+        !lowerGetUrl.includes('127.0.0.1:4848') &&
+        !lowerGetUrl.includes('localhost:4848') &&
+        !lowerGetUrl.includes('firebaseio.com')
+      ) {
+        const listFallbackContact = extractContactIdFromSendUrl(url) || extractContactIdFromSendUrl(window.location.href);
+        response.clone().json().then((data) => {
+          const arr = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : (Array.isArray(data?.items) ? data.items : (Array.isArray(data?.messages) ? data.messages : null)));
+          if (arr && arr.length > 0) recordContactMessageListForSla(arr, listFallbackContact);
+        }).catch(() => {});
+      }
+    }
+
     // Analizar respuestas JSON relevantes en busca de datos de usuario y catálogo de etiquetas (sin bloquear el flujo)
     try {
       const lowerResUrl = String(url || '').toLowerCase();
-      const reqMethod = (init?.method || (typeof resource === 'object' ? resource?.method : 'GET')) || 'GET';
-      if (response && response.ok && /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(lowerResUrl) && String(reqMethod).toUpperCase() === 'GET') {
+      const upperMethod = String(method || 'GET').toUpperCase();
+      if (response && response.ok && /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(lowerResUrl) && upperMethod === 'GET') {
         response.clone().json().then(data => {
           recordWorkspaceTagsFromPayload(data);
         }).catch(() => {});
@@ -470,9 +1177,14 @@
           captureMineSnapshotFromInboxResponse(url, snapBodyStr, data);
         }).catch(() => {});
       }
-      if (!isFlashApartadorActive && (url.includes('/user') || url.includes('/me') || url.includes('/profile') || url.includes('/member'))) {
+      if (!isFlashApartadorActive && response && response.ok && isInboxListRequestCandidateBridge(url, upperMethod)) {
         response.clone().json().then(data => {
-          findAdvisorUserId(data);
+          inspectPossibleInboxListResponseBridge(url, upperMethod, bodyStr, data, 'fetch_passive');
+        }).catch(() => {});
+      }
+      if (!isFlashApartadorActive && !apiSession.verifiedUserId && /(?:\/me|\/profile|\/auth\/user)(?:[\/_?-]|$)/i.test(lowerResUrl) && !/(?:\/members|\/users|\/team)/i.test(lowerResUrl)) {
+        response.clone().json().then(data => {
+          findAdvisorUserId(data, true);
           if (apiSession.userId) persistSession();
         }).catch(() => { });
       }
@@ -505,23 +1217,60 @@
     if (isTurboApiAllowedForMode() && isThirdPartyTelemetryUrl(this.__radarUrl)) {
       return;
     }
+    const bodyStr = typeof body === 'string' ? body : null;
+    if (isOutgoingMessageSendCandidate(this.__radarUrl, this.__radarMethod, bodyStr)) {
+      const fallbackContactAtSend = extractContactIdFromSendUrl(window.location.href);
+      const xhrUrl = this.__radarUrl;
+      this.addEventListener('load', function () {
+        if (this.status < 200 || this.status >= 300) return;
+        let parsedRes = null;
+        try {
+          if (this.responseType === 'json' && this.response) parsedRes = this.response;
+          else if ((this.responseType === '' || this.responseType === 'text') && this.responseText) parsedRes = JSON.parse(this.responseText);
+        } catch (e) {}
+        handleOutgoingSlaHttpSend(xhrUrl, fallbackContactAtSend, bodyStr, parsedRes);
+      });
+    } else if (isCloseConversationRequestCandidate(this.__radarUrl, this.__radarMethod, bodyStr)) {
+      const xhrUrl = this.__radarUrl;
+      const fallbackUrl = window.location.href;
+      this.addEventListener('load', function () {
+        if (this.status < 200 || this.status >= 300) return;
+        let parsedRes = null;
+        try {
+          if (this.responseType === 'json' && this.response) parsedRes = this.response;
+          else if ((this.responseType === '' || this.responseType === 'text') && this.responseText) parsedRes = JSON.parse(this.responseText);
+        } catch (e) {}
+        emitSlaConvClosedBridge(extractContactIdFromHttpPayload(bodyStr, parsedRes, xhrUrl, fallbackUrl), 'xhr_close');
+      });
+    }
     try {
       const xhrLower = String(this.__radarUrl || '').toLowerCase();
-      const xhrBodyStr = typeof body === 'string' ? body : null;
-      if (!isFlashApartadorActive || !apiSession.token || /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(xhrLower) || (xhrBodyStr && /"tags?"|"tagnames?"|"tagids?"|"tag_ids?"|"pausa"/i.test(xhrBodyStr))) {
-        analyzeNetworkRequest(this.__radarUrl, this.__radarMethod, this.__radarHeaders, xhrBodyStr);
+      if (!isFlashApartadorActive || !apiSession.token || /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(xhrLower) || (bodyStr && /"tags?"|"tagnames?"|"tagids?"|"tag_ids?"|"pausa"/i.test(bodyStr))) {
+        analyzeNetworkRequest(this.__radarUrl, this.__radarMethod, this.__radarHeaders, bodyStr);
       }
     } catch (e) { }
     if (!isFlashApartadorActive && this.__radarUrl && /inbox|contact|conversation/i.test(String(this.__radarUrl))) {
       const snapXhrUrl = this.__radarUrl;
-      const snapXhrBody = typeof body === 'string' ? body : null;
       this.addEventListener('load', function () {
         if (this.status < 200 || this.status >= 300) return;
         try {
           let parsedRes = null;
           if (this.responseType === 'json' && this.response) parsedRes = this.response;
           else if ((this.responseType === '' || this.responseType === 'text') && this.responseText) parsedRes = JSON.parse(this.responseText);
-          if (parsedRes) captureMineSnapshotFromInboxResponse(snapXhrUrl, snapXhrBody, parsedRes);
+          if (parsedRes) captureMineSnapshotFromInboxResponse(snapXhrUrl, bodyStr, parsedRes);
+        } catch (e) {}
+      });
+    }
+    if (!isFlashApartadorActive && isInboxListRequestCandidateBridge(this.__radarUrl, this.__radarMethod)) {
+      const xhrListUrl = this.__radarUrl;
+      const xhrListMethod = String(this.__radarMethod || 'GET').toUpperCase();
+      this.addEventListener('load', function () {
+        if (this.status < 200 || this.status >= 300) return;
+        try {
+          let parsedRes = null;
+          if (this.responseType === 'json' && this.response) parsedRes = this.response;
+          else if ((this.responseType === '' || this.responseType === 'text') && this.responseText) parsedRes = JSON.parse(this.responseText);
+          if (parsedRes) inspectPossibleInboxListResponseBridge(xhrListUrl, xhrListMethod, bodyStr, parsedRes, 'xhr_passive');
         } catch (e) {}
       });
     }
@@ -1063,6 +1812,7 @@
       pruneMapByAgeOrSize(teammateAssignedContactsMap, 600000, 1500, (v) => Number(v?.ts) || 0);
       pruneMapByAgeOrSize(preFetchedContactsMap, 180000, 600, (v) => Number(v?.ts) || 0);
       pruneMapByAgeOrSize(preFetchedConvsMap, 180000, 600, (v) => Number(v?.ts) || 0);
+      pruneMapByAgeOrSize(contactHumanSlaCache, 3600000, 350, (v) => Number(v?.updatedAt) || 0);
       pruneMapByAgeOrSize(recentReassigns, 300000, 1000, (v) => Number(v) || 0);
       if (processedTakeoverIds.size > 2000) {
         const dropCount = processedTakeoverIds.size - 1200;
@@ -2141,6 +2891,56 @@
           ''
         ).toLowerCase();
 
+        const senderObj = activity.sender || activity.payload?.sender || activity.payload?.message?.sender || {};
+        const msgObj = activity.payload?.message || activity.message || {};
+        const senderSource = String(
+          activity.source ||
+          activity.payload?.source ||
+          msgObj.source ||
+          senderObj.source ||
+          senderObj.type ||
+          senderObj.role ||
+          ''
+        ).toLowerCase();
+        const isWorkflowOrBotOutgoing = Boolean(
+          senderSource.includes('workflow') ||
+          senderSource.includes('bot') ||
+          senderSource.includes('api') ||
+          senderSource.includes('automation') ||
+          senderSource.includes('ai') ||
+          senderObj.isBot ||
+          msgObj.isBot ||
+          msgObj.automated ||
+          activity.workflowId ||
+          activity.payload?.workflowId
+        );
+        const { uid: myUidSla, name: myVerifiedNameSla } = getVerifiedSlaUserIdentityBridge();
+        const payloadHasAssigneeKey = Boolean(
+          (activity.payload && ('assigneeUserId' in activity.payload || 'assigneeId' in activity.payload || 'assignee' in activity.payload || 'userId' in activity.payload)) ||
+          (activity.contact && ('assigneeUserId' in activity.contact || 'assigneeId' in activity.contact || 'assignee' in activity.contact))
+        );
+        const isAssigneeBotOrEmptySla = isAiBotIdentityBridge(newAssigneeId, newAssigneeName, activity.payload?.assignee || activity.contact?.assignee);
+        const isUnassignedSocketSla = Boolean(
+          newAssigneeName === 'unassigned' ||
+          newAssigneeName === 'sin asignar' ||
+          newAssigneeId === '0' ||
+          (payloadHasAssigneeKey && !newAssigneeId && !newAssigneeName) ||
+          actType.includes('unassign')
+        );
+        const hasSocketAssigneeInfo = Boolean(newAssigneeId || newAssigneeName || isUnassignedSocketSla);
+        const isMineAssigneeSla = Boolean(
+          !isUnassignedSocketSla && (
+            (myUidSla && newAssigneeId && newAssigneeId === myUidSla) ||
+            (newAssigneeName && isSelfIdentityForSlaBridge(newAssigneeName) && (!myUidSla || !newAssigneeId || newAssigneeId === myUidSla))
+          )
+        );
+        const isOtherHumanAssigneeSla = Boolean(
+          !isMineAssigneeSla &&
+          !isUnassignedSocketSla &&
+          !isAssigneeBotOrEmptySla &&
+          (newAssigneeId || newAssigneeName || isTeammateCheck(newAssigneeName))
+        );
+
         if (anyContactId) {
           const rawLifecycle =
             activity.contact?.lifecycle?.name ||
@@ -2152,6 +2952,17 @@
             activity.payload?.lifecycle ||
             activity.conversation?.lifecycle ||
             '';
+
+          const actStatusSla = String(activity.payload?.status || activity.conversation?.status || activity.status || '').toLowerCase().trim();
+          const isConvClosedBySocket = Boolean(
+            !actType.includes('reopen') && (
+              actType.includes('close') ||
+              actStatusSla === 'closed' ||
+              actStatusSla === 'done' ||
+              actStatusSla === 'resolved' ||
+              (!actType.includes('open') && (activity.conversation?.closedAt || activity.payload?.closedAt))
+            )
+          );
 
           // A. Si el socket reporta "Conversation opened", "Lifecycle" o el primer evento de anuncio ("Unsupported Message" / Ad Click),
           // lanzar Pre-Auditoría ultraligera de GET /contact en 0ms para que cuando llegue la palabra "King"/"Secreto" ya esté resuelta en RAM (0ms).
@@ -2165,10 +2976,17 @@
                 prefetchContactAudit(anyContactId, apiSession.spaceId);
               }
             }
-          } else if (actType.includes('close') || actType.includes('reopen') || actType.includes('unassign')) {
+          } else if (actType.includes('close') || actType.includes('reopen') || actType.includes('unassign') || isConvClosedBySocket) {
             freshOpenedContactsMap.delete(anyContactId);
-            teammateAssignedContactsMap.set(anyContactId, { id: newAssigneeId, name: `Evento:${actType}`, ts: Date.now() });
+            teammateAssignedContactsMap.set(anyContactId, { id: newAssigneeId, name: `Evento:${actType || actStatusSla}`, ts: Date.now() });
             processedTakeoverIds.add(anyContactId);
+            if (isConvClosedBySocket) {
+              emitSlaConvClosedBridge(anyContactId, actType || actStatusSla || 'socket_close');
+            } else if (actType.includes('unassign')) {
+              window.dispatchEvent(new CustomEvent('RADAR_SOCKET_CONV_REASSIGNED', {
+                detail: { contactId: anyContactId, isMineAssignee: false, isOtherHumanAssignee: false, assigneeId: '', assigneeName: '', actType, accountUid: myUidSla }
+              }));
+            }
           } else {
             if (actContactName && freshOpenedContactsMap.has(anyContactId) && !freshOpenedContactsMap.get(anyContactId).name) {
               freshOpenedContactsMap.get(anyContactId).name = actContactName;
@@ -2177,6 +2995,82 @@
             // pre-cargar GET /contact en segundo plano para tener su Lifecycle y fecha de creación listos en 0ms.
             if (isFlashApartadorActive && !processedTakeoverIds.has(anyContactId) && !teammateAssignedContactsMap.has(anyContactId)) {
               prefetchContactAudit(anyContactId, apiSession.spaceId);
+            }
+          }
+
+          if (actType.includes('assign') && !actType.includes('unassign')) {
+            if (isMineAssigneeSla) rememberOwnedContactIdBridge(anyContactId);
+            else if (isOtherHumanAssigneeSla) forgetOwnedContactIdBridge(anyContactId);
+            window.dispatchEvent(new CustomEvent('RADAR_SOCKET_CONV_REASSIGNED', {
+              detail: {
+                contactId: anyContactId,
+                isMineAssignee: isMineAssigneeSla,
+                isOtherHumanAssignee: isOtherHumanAssigneeSla,
+                assigneeId: newAssigneeId,
+                assigneeName: newAssigneeName,
+                actType,
+                accountUid: myUidSla
+              }
+            }));
+          }
+
+          // Detectar comentarios de alerta SLA del bot de Sandro (@Asesor ... lleva XX min esperando tu respuesta)
+          if (actType.includes('comment')) {
+            const commentText = String(
+              activity.payload?.comment?.text ||
+              activity.payload?.message?.text ||
+              activity.payload?.text ||
+              activity.text ||
+              ''
+            ).trim();
+            if (/esperando\s+tu\s+respuesta/i.test(commentText)) {
+              const mentionedIds = Array.isArray(activity.payload?.mentionedUserIds)
+                ? activity.payload.mentionedUserIds.map(String)
+                : [];
+              const selfLower = (myVerifiedNameSla || '').toLowerCase().trim();
+              const isMentionForSelf = Boolean(
+                (myUidSla && mentionedIds.includes(myUidSla)) ||
+                (selfLower && commentText.toLowerCase().includes(`@${selfLower}`)) ||
+                isSelfIdentityForSlaBridge(commentText)
+              );
+              const mentionedLeads = [];
+              const seenMentioned = new Set();
+              const lineRgx = /([^\n:]{1,80}?),\s*(\d+)\s*(?:(h|hr|hrs|hora|horas)\s*(?:(\d+)\s*(?:m|min|mins))?|(m|min|mins))\s*:[^\n]*?inbox\/(\d+)/gi;
+              let lm;
+              while ((lm = lineRgx.exec(commentText)) !== null) {
+                const leadName = String(lm[1] || '').replace(/^[-•*\s]+/, '').trim();
+                const leadId = String(lm[6] || '').trim();
+                let mins = 30;
+                if (lm[3]) {
+                  mins = Number(lm[2]) * 60 + (lm[4] ? Number(lm[4]) : 0);
+                } else {
+                  mins = Number(lm[2]) || 30;
+                }
+                if (leadId && !seenMentioned.has(leadId)) {
+                  seenMentioned.add(leadId);
+                  if (isMentionForSelf) rememberOwnedContactIdBridge(leadId);
+                  mentionedLeads.push({
+                    contactId: leadId,
+                    contactName: leadName || `Lead #${leadId}`,
+                    reportedMinutes: mins
+                  });
+                }
+              }
+              const minMatch = commentText.match(/lleva\s+(\d+)\s*min/i) || commentText.match(/,\s*(\d+)\s*min\b/i);
+              window.dispatchEvent(new CustomEvent('RADAR_SLA_MENTION_DETECTED', {
+                detail: {
+                  contactId: anyContactId,
+                  contactName: actContactName || `Lead #${anyContactId}`,
+                  text: commentText,
+                  reportedMinutes: minMatch ? Number(minMatch[1]) : (mentionedLeads[0]?.reportedMinutes || 30),
+                  mentionedLeads,
+                  isMentionForSelf,
+                  isMineAssignee: isMineAssigneeSla,
+                  isOtherHumanAssignee: isOtherHumanAssigneeSla,
+                  accountUid: myUidSla,
+                  createdAt: activity.createdAt || new Date().toISOString()
+                }
+              }));
             }
           }
 
@@ -2251,24 +3145,58 @@
           }
         }
 
+        // ⚡ Actualizar reloj SLA ante mensajes salientes confirmados por WebSocket (24/7)
+        if (activity.traffic === 'outgoing' && (activity.type === 'message' || activity.payload?.message)) {
+          const outSlaContactId = activity.contactId || activity.payload?.contactId || activity.conversationId;
+          const outSlaText = activity.payload?.message?.text || activity.payload?.message?.content || activity.text || '';
+          const outSlaCreatedAt = activity.createdAt || activity.payload?.message?.createdAt || new Date().toISOString();
+          const outApiKind = classifyAutomatedApiMessageBridge(outSlaText);
+          const outIsWaitApology = outApiKind === 'wait_apology';
+          if (outSlaContactId) {
+            if (outIsWaitApology) {
+              emitSlaApiOutgoingSeenBridge(outSlaContactId, outSlaText, {
+                kind: 'wait_apology',
+                senderSource,
+                isMineAssignee: isMineAssigneeSla,
+                isOtherHumanAssignee: isOtherHumanAssigneeSla,
+                createdAt: outSlaCreatedAt,
+                msgMs: parseTimestampMs(outSlaCreatedAt) || Date.now()
+              });
+            } else {
+              emitSlaOutgoingSeenBridge(outSlaContactId);
+            }
+          }
+        }
+
         // ⚡ Notificar mensajes salientes (DESACTIVADO automáticamente mientras corre el Auto-Apartador Flash)
         if (!isFlashApartadorActive && activity.traffic === 'outgoing' && activity.type === 'message') {
           const outContactId = activity.contactId || activity.payload?.contactId || activity.conversationId;
           if (outContactId) {
             const outText = activity.payload?.message?.text || activity.payload?.message?.content || activity.text || '';
+            const outApiKind = classifyAutomatedApiMessageBridge(outText);
+            const outIsWaitApology = outApiKind === 'wait_apology';
+            const outIsApiOrBot = Boolean(isWorkflowOrBotOutgoing || isMessageObjFromApiOrBotBridge(activity));
             window.dispatchEvent(new CustomEvent('RADAR_SOCKET_CHAT_ACTIVITY', {
               detail: {
                 traffic: 'outgoing',
                 contactId: String(outContactId),
                 text: outText,
+                senderSource,
+                isBotOrWorkflow: outIsApiOrBot,
+                isWaitApology: outIsWaitApology,
+                apiKind: outApiKind || '',
+                isMineAssignee: isMineAssigneeSla,
+                isOtherHumanAssignee: isOtherHumanAssigneeSla,
+                assigneeId: newAssigneeId,
+                accountUid: myUidSla,
                 createdAt: activity.createdAt || activity.payload?.message?.createdAt || new Date().toISOString(),
                 spaceId: apiSession.spaceId || '384258'
               }
             }));
 
-            // 🛡️ Blindaje por Frase Clave: Si Daniela envió su frase, reclamar el lead automáticamente
-            if (matchesTrackingPhraseBridge(outText)) {
-              console.log(`🛡️ [RespondRadar Phrase Tracker 0ms] ¡Frase de Dey enviada en chat ${outContactId}! Blindando lead...`);
+            // 🛡️ Blindaje por Frase Clave: Solo si pertenece al usuario actual y no es API/Bot
+            if (!outIsApiOrBot && !isOtherHumanAssigneeSla && !isUnassignedSocketSla && matchesTrackingPhraseBridge(outText)) {
+              console.log(`🛡️ [RespondRadar Phrase Tracker 0ms] ¡Frase de asesor enviada en chat ${outContactId}! Blindando lead...`);
               window.dispatchEvent(new CustomEvent('RADAR_PHRASE_MATCH_DETECTED', {
                 detail: {
                   conversationId: String(outContactId),
@@ -2289,6 +3217,36 @@
           const channel = activity.payload?.channel || activity.channel;
           const cachedFresh = contactId ? freshOpenedContactsMap.get(String(contactId)) : null;
           const contactName = activity.contact?.name || activity.contact?.firstName || activity.sender?.name || cachedFresh?.name || `Lead #${contactId}`;
+
+          const incomingCreatedAt = activity.createdAt || activity.payload?.message?.createdAt || activity.timestamp || new Date().toISOString();
+          const incomingMsgMs = parseTimestampMs(incomingCreatedAt) || Date.now();
+          if (contactId) {
+            const inCidStr = String(contactId);
+            if (isMineAssigneeSla) rememberOwnedContactIdBridge(inCidStr);
+            else if (isOtherHumanAssigneeSla || isUnassignedSocketSla) forgetOwnedContactIdBridge(inCidStr);
+            updateContactHumanSlaCache(inCidStr, { lastIncomingMs: incomingMsgMs });
+            clearClosedMessagingWindowBridge(inCidStr, incomingMsgMs);
+
+            const isRecentIncomingSla = (Date.now() - incomingMsgMs <= 10 * 60 * 1000);
+            if (isRecentIncomingSla) {
+              window.dispatchEvent(new CustomEvent('RADAR_SLA_LIVE_ACTIVITY', {
+                detail: {
+                  traffic: 'incoming',
+                  contactId: inCidStr,
+                  name: contactName,
+                  isMineAssignee: isMineAssigneeSla,
+                  isOtherHumanAssignee: isOtherHumanAssigneeSla,
+                  isUnassigned: isUnassignedSocketSla,
+                  hasExplicitAssignee: hasSocketAssigneeInfo,
+                  isKnownOwned: myOwnedContactIdsBridge.has(inCidStr),
+                  accountUid: myUidSla,
+                  createdAt: incomingCreatedAt,
+                  msgMs: incomingMsgMs,
+                  spaceId: apiSession.spaceId || '384258'
+                }
+              }));
+            }
+          }
 
           // -------------------------------------------------------------------
           // ⚡ RASTREO REAL-TIME DE LEADS APARTADOS VÍA WEBSOCKET (0ms)
@@ -3204,6 +4162,1583 @@
   window.addEventListener('RADAR_REQUEST_API_SESSION', () => {
     refreshLoggedUserFromApp(false);
     window.dispatchEvent(new CustomEvent('RADAR_API_SESSION_UPDATED', { detail: { ...apiSession } }));
+  });
+
+  async function verifySingleContactSlaTruthBridge(cIdStr, targetSpace, opts = {}) {
+    const cleanId = String(cIdStr || '').trim();
+    if (!cleanId) return { ok: false, error: 'Missing conversationId' };
+    try {
+      const { uid: verifiedUid } = getVerifiedSlaUserIdentityBridge();
+      if (!verifiedUid) {
+        return { ok: false, reason: 'auth_not_ready', error: 'Sesión no verificada aún' };
+      }
+      const headers = getFastApiHeaders(targetSpace);
+      const [contactRes, convsRes] = await Promise.all([
+        originalFetch(`https://app.respond.io/api/v2/contact/${cleanId}`, {
+          method: 'GET',
+          headers,
+          credentials: 'include'
+        }).catch(() => null),
+        originalFetch(`https://app.respond.io/api/v2/contact/${cleanId}/conversations`, {
+          method: 'GET',
+          headers,
+          credentials: 'include'
+        }).catch(() => null)
+      ]);
+
+      if (!contactRes || !contactRes.ok) {
+        return { ok: false, status: contactRes ? contactRes.status : 0 };
+      }
+
+      const contactJson = await contactRes.json().catch(() => null);
+      const convsJson = (convsRes && convsRes.ok) ? await convsRes.json().catch(() => null) : null;
+      const contactData = contactJson?.data || contactJson?.contact || contactJson || {};
+      const isConvClosedObj = (cv) => {
+        if (!cv || typeof cv !== 'object') return false;
+        const st = String(cv.status || cv.conversationStatus || cv.conversation_status || '').toLowerCase().trim();
+        if (st === 'open' || st === 'active' || st === 'reopened') return false;
+        if (st === 'closed' || st === 'done' || st === 'resolved') return true;
+        return Boolean(cv.isClosed === true || (cv.closedAt && !cv.reopenedAt && !cv.openedAt));
+      };
+      const convList = convsJson?.data || convsJson?.conversations || (Array.isArray(convsJson) ? convsJson : []);
+      const openConv = Array.isArray(convList)
+        ? convList.find(cv => !isConvClosedObj(cv))
+        : null;
+      const latestConv = openConv || (Array.isArray(convList) && convList.length > 0 ? convList[0] : (contactData.activeConversation || contactData.conversation || {}));
+
+      const contactTopStatus = String(contactData.status || contactData.conversationStatus || contactData.conversation_status || '').toLowerCase().trim();
+      let isOpen = true;
+      if (contactTopStatus === 'open') {
+        isOpen = true;
+      } else if (Array.isArray(convList) && convList.length > 0) {
+        isOpen = Boolean(openConv);
+      } else if (isConvClosedObj(latestConv) || isConvClosedObj(contactData)) {
+        isOpen = false;
+      }
+
+      const { assigneeObj, cAssigneeId, cAssigneeName, isExplicitlyUnassigned } = resolveAssigneeFieldsFromItemBridge(contactData, contactData, latestConv);
+      const hasExplicitAssignee = Boolean(cAssigneeId || cAssigneeName || isExplicitlyUnassigned);
+
+      const myUid = verifiedUid;
+      const isBotAssignee = Boolean(!isExplicitlyUnassigned && (cAssigneeId || cAssigneeName) && isAiBotIdentityBridge(cAssigneeId, cAssigneeName, assigneeObj));
+      const isMineExplicit = Boolean(
+        !isExplicitlyUnassigned && (
+          (myUid && cAssigneeId && cAssigneeId === myUid) ||
+          (cAssigneeName && isSelfIdentityForSlaBridge(cAssigneeName) && (!myUid || !cAssigneeId || cAssigneeId === myUid))
+        )
+      );
+      const isAssignedToOtherHuman = Boolean(!isExplicitlyUnassigned && (cAssigneeId || cAssigneeName) && !isMineExplicit && !isBotAssignee && (cAssigneeId || cAssigneeName || isTeammateCheck(cAssigneeName)));
+      const isMine = isMineExplicit;
+
+      const rawTags = Array.isArray(contactData.tags)
+        ? contactData.tags
+        : (Array.isArray(contactData.tagIds) ? contactData.tagIds : (Array.isArray(contactData.tagNames) ? contactData.tagNames : []));
+      const knownPausaId = workspaceTagsCacheBridge.get('pausa')?.id ?? DEFAULT_PAUSA_TAG_ID_BY_SPACE[String(targetSpace)] ?? 5179404;
+      const hasPausaTag = rawTags.some(t => {
+        if (typeof t === 'number' && Number.isFinite(t)) return Number(t) === Number(knownPausaId);
+        if (typeof t === 'string' && /^\d+$/.test(t.trim())) return Number(t.trim()) === Number(knownPausaId);
+        if (t && typeof t === 'object') {
+          const tid = t.id ?? t.tagId ?? t._id;
+          if (tid !== undefined && tid !== null && Number(tid) === Number(knownPausaId)) return true;
+        }
+        const label = typeof t === 'string' ? t : (t?.name || t?.label || t?.title || '');
+        return /\bpausa\b/i.test(String(label));
+      });
+      if (isMine) rememberOwnedContactIdBridge(cleanId);
+      else forgetOwnedContactIdBridge(cleanId);
+
+      const lastMsg = latestConv?.lastMessage || contactData.lastMessage || null;
+      const rawLastTraffic = String(lastMsg?.traffic || lastMsg?.direction || '').toLowerCase();
+      const lastMsgText = extractMessageTextBridge(lastMsg);
+      const lastMsgApiKind = classifyAutomatedApiMessageBridge(lastMsgText);
+      const lastSenderIsBot = Boolean(lastMsg && (isMessageObjFromApiOrBotBridge(lastMsg) || lastMsgApiKind));
+      const lastIsWaitApology = Boolean(lastMsg && rawLastTraffic === 'outgoing' && lastMsgApiKind === 'wait_apology');
+
+      if (rawLastTraffic === 'outgoing' && lastIsWaitApology && lastMsgText) {
+        emitSlaApiOutgoingSeenBridge(cleanId, lastMsgText, {
+          kind: 'wait_apology',
+          isMineAssignee: isMine,
+          isOtherHumanAssignee: isAssignedToOtherHuman,
+          passiveLearnOnly: true
+        });
+      }
+
+      let lastIncomingMs = parseTimestampMs(
+        contactData.lastIncomingMessageTime ||
+        contactData.lastIncomingMessageAt ||
+        latestConv?.lastIncomingMessageTime ||
+        (rawLastTraffic === 'incoming' ? (lastMsg?.createdAt || lastMsg?.timestamp) : null)
+      );
+      const lastOutgoingMs = parseTimestampMs(
+        contactData.lastOutgoingMessageTime ||
+        contactData.lastOutgoingMessageAt ||
+        latestConv?.lastOutgoingMessageTime ||
+        latestConv?.lastOutgoingMessageAt ||
+        (rawLastTraffic === 'outgoing' ? (lastMsg?.createdAt || lastMsg?.timestamp) : null)
+      );
+      const lastMessageMs = parseTimestampMs(
+        lastMsg?.createdAt ||
+        lastMsg?.timestamp ||
+        latestConv?.lastMessageAt ||
+        contactData.lastMessageTime
+      );
+
+      let cachedHumanSla = contactHumanSlaCache.get(cleanId) || null;
+      const isCachedHumanStaleByLastMsg = Boolean(
+        cachedHumanSla && lastMessageMs && lastMessageMs > (cachedHumanSla.updatedAt || 0)
+      );
+      if (isCachedHumanStaleByLastMsg) cachedHumanSla = null;
+      const hasFreshMessageList = Boolean(
+        cachedHumanSla &&
+        cachedHumanSla.hasFetchedMessageList &&
+        (Date.now() - (cachedHumanSla.updatedAt || 0) <= 45000)
+      );
+      const needsMessageHistoryFetch = Boolean(
+        isOpen && isMine &&
+        (opts.forceMessages || !rawLastTraffic || lastIsWaitApology || rawLastTraffic === 'incoming') &&
+        !hasFreshMessageList
+      );
+      if (needsMessageHistoryFetch) {
+        const fetchedSummary = await fetchContactRecentMessagesForSlaBridge(cleanId, headers, {
+          latestConvId: latestConv?.id || latestConv?.conversationId || null,
+          expectedLastMsgMs: lastMessageMs || 0
+        });
+        if (fetchedSummary) cachedHumanSla = fetchedSummary;
+      }
+
+      const rawLastIncomingMs = lastIncomingMs;
+      let lastTraffic = rawLastTraffic;
+      let isAlreadyReplied = false;
+      let lastDirectionConfirmed = false;
+
+      if (cachedHumanSla && (cachedHumanSla.lastIncomingMs || cachedHumanSla.lastHumanOutgoingMs)) {
+        const histIn = Math.max(lastIncomingMs || 0, cachedHumanSla.lastIncomingMs || 0);
+        const histOut = cachedHumanSla.lastHumanOutgoingMs || 0;
+        if (histIn && histOut) {
+          if (histOut >= histIn) {
+            isAlreadyReplied = true;
+            lastTraffic = 'outgoing';
+            lastDirectionConfirmed = true;
+          } else {
+            isAlreadyReplied = false;
+            lastTraffic = 'incoming';
+            lastIncomingMs = cachedHumanSla.firstUnrepliedIncomingMs || histIn;
+            lastDirectionConfirmed = true;
+          }
+        } else if (histIn && !histOut) {
+          isAlreadyReplied = false;
+          lastTraffic = 'incoming';
+          lastIncomingMs = cachedHumanSla.firstUnrepliedIncomingMs || histIn;
+          lastDirectionConfirmed = true;
+        } else if (histOut && !histIn) {
+          isAlreadyReplied = true;
+          lastTraffic = 'outgoing';
+          lastDirectionConfirmed = true;
+        }
+      } else if (rawLastTraffic === 'outgoing' && lastIsWaitApology) {
+        isAlreadyReplied = false;
+        lastTraffic = 'incoming';
+        lastDirectionConfirmed = true;
+      } else {
+        isAlreadyReplied = Boolean(
+          rawLastTraffic === 'outgoing' ||
+          (lastOutgoingMs && lastIncomingMs && lastOutgoingMs >= lastIncomingMs) ||
+          (lastIncomingMs && lastMessageMs && lastMessageMs > lastIncomingMs + 1500 && rawLastTraffic !== 'incoming')
+        );
+        lastDirectionConfirmed = Boolean(
+          rawLastTraffic === 'incoming' ||
+          rawLastTraffic === 'outgoing' ||
+          isAlreadyReplied ||
+          (lastIncomingMs && lastOutgoingMs)
+        );
+      }
+
+      const realLastIncomingMs = Math.max(
+        rawLastIncomingMs || 0,
+        cachedHumanSla?.lastIncomingMs || 0,
+        rawLastTraffic === 'incoming' ? (lastMessageMs || 0) : 0
+      );
+      const fallbackActivityMs = parseTimestampMs(
+        latestConv?.lastMessageAt ||
+        latestConv?.updatedAt ||
+        latestConv?.lastActivityTime ||
+        contactData.lastActivityTime ||
+        contactData.lastActivityAt ||
+        contactData.updatedAt
+      );
+      const ageRefMs = realLastIncomingMs || lastMessageMs || lastOutgoingMs || fallbackActivityMs;
+      const isBeyondLookbackWindow = Boolean(ageRefMs && (Date.now() - ageRefMs) >= SLA_MAX_LOOKBACK_BRIDGE_MS);
+      const isMessagingWindowClosed = Boolean(
+        isMessagingWindowClosedForSlaBridge({
+          contactId: cleanId,
+          contactObj: contactData,
+          convObj: latestConv,
+          lastIncomingMs: realLastIncomingMs
+        }) ||
+        isBeyondLookbackWindow
+      );
+
+      const fromMessageHistory = Boolean(cachedHumanSla && (cachedHumanSla.lastIncomingMs || cachedHumanSla.lastHumanOutgoingMs));
+      const contactName = [contactData.firstName || '', contactData.lastName || ''].join(' ').trim() || contactData.name || `Lead #${cleanId}`;
+
+      return {
+        ok: true,
+        conversationId: cleanId,
+        spaceId: String(targetSpace || '384258'),
+        accountUid: myUid,
+        isOpen,
+        isMine,
+        hasExplicitAssignee,
+        isUnassigned: isExplicitlyUnassigned,
+        isAssignedToOtherHuman,
+        hasPausaTag,
+        lastTraffic,
+        lastSenderIsBot,
+        lastIsWaitApology,
+        lastMsgApiKind: lastMsgApiKind || '',
+        isAlreadyReplied,
+        isMessagingWindowClosed,
+        isBeyondLookbackWindow,
+        fromMessageHistory,
+        lastDirectionConfirmed,
+        lastIncomingMs,
+        lastOutgoingMs,
+        lastMessageMs,
+        contactName
+      };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Error checking SLA' };
+    }
+  }
+
+  window.addEventListener('RADAR_CHECK_CONTACT_SLA', async (e) => {
+    const detail = e.detail || {};
+    const requestId = detail.requestId;
+    const cIdStr = String(detail.conversationId || '').trim();
+    const targetSpace = detail.spaceId || apiSession.spaceId || '384258';
+    const result = await verifySingleContactSlaTruthBridge(cIdStr, targetSpace, {
+      forceMessages: Boolean(detail.forceMessages)
+    });
+    window.dispatchEvent(new CustomEvent('RADAR_CHECK_CONTACT_SLA_RESULT', {
+      detail: { requestId, conversationId: cIdStr, ...result }
+    }));
+  });
+
+  let _lastSlaPreloadDebug = { capturedEndpoint: null, lastSampleKeys: [], lastPreloadResult: null, lastPaginationKeys: [], endpointStatuses: [] };
+
+  function isInboxListRequestCandidateBridge(url, method) {
+    if (!url || typeof url !== 'string') return false;
+    const m = String(method || 'GET').toUpperCase();
+    if (m !== 'GET' && m !== 'POST') return false;
+    const low = url.toLowerCase();
+    if (
+      low.includes('127.0.0.1:4848') ||
+      low.includes('localhost:4848') ||
+      low.includes('firebaseio.com') ||
+      low.includes('/socket') ||
+      low.includes('/user-events') ||
+      low.includes('/assign') ||
+      low.includes('/bot-status') ||
+      low.includes('/typing') ||
+      low.includes('/message/send') ||
+      low.includes('/analytics') ||
+      low.includes('/metrics') ||
+      low.includes('/notification') ||
+      low.includes('/settings') ||
+      low.includes('/workspace') ||
+      low.includes('/team') ||
+      low.includes('/upload') ||
+      low.includes('/media') ||
+      low.includes('/avatar') ||
+      /(?:^|[\/_-])tags?(?:[\/_?-]|$)/i.test(low) ||
+      /\/contacts?\/\d+(?:$|\?)/i.test(low) ||
+      isThirdPartyTelemetryUrl(low)
+    ) {
+      return false;
+    }
+    const isRespondOrigin = low.includes('respond.io') || low.startsWith('/api/') || low.startsWith('/messaging/');
+    if (!isRespondOrigin) return false;
+    return (
+      low.includes('/contact') ||
+      low.includes('/inbox') ||
+      low.includes('/conversation') ||
+      low.includes('/messaging/ajax') ||
+      low.includes('/messages') ||
+      low.includes('/search')
+    );
+  }
+
+  function extractMessageArrayFromPayloadBridge(data) {
+    if (!data) return null;
+    const candidates = [
+      Array.isArray(data) ? data : null,
+      Array.isArray(data?.data) ? data.data : null,
+      Array.isArray(data?.items) ? data.items : null,
+      Array.isArray(data?.messages) ? data.messages : null,
+      Array.isArray(data?.data?.items) ? data.data.items : null,
+      Array.isArray(data?.data?.messages) ? data.data.messages : null
+    ];
+    for (const arr of candidates) {
+      if (!arr || arr.length === 0) continue;
+      const sample = arr.slice(0, 5);
+      const isMsgs = sample.some(it => (
+        it && typeof it === 'object' &&
+        (it.traffic === 'incoming' || it.traffic === 'outgoing' || it.direction === 'incoming' || it.direction === 'outgoing') &&
+        (it.messageType || it.payload?.message || it.message || 'text' in it || it.type === 'message')
+      ));
+      if (isMsgs) return arr;
+    }
+    return null;
+  }
+
+  async function fetchContactRecentMessagesForSlaBridge(cIdStr, headers, opts = {}) {
+    const cleanId = String(cIdStr || '').trim();
+    if (!cleanId) return null;
+    const convIdStr = (opts?.latestConvId && /^\d+$/.test(String(opts.latestConvId))) ? String(opts.latestConvId) : '';
+    const candidates = [];
+    if (capturedMessageListEndpoint && capturedMessageListEndpoint.url) {
+      let mUrl = String(capturedMessageListEndpoint.url);
+      if (mUrl.startsWith('/')) mUrl = `https://app.respond.io${mUrl}`;
+      mUrl = mUrl
+        .replace(/(\/(?:contacts?|inbox)\/)\d+/i, `$1${cleanId}`)
+        .replace(/([?&](?:contactId|contact_id|id)=)\d+/i, `$1${cleanId}`);
+      if (convIdStr) {
+        mUrl = mUrl
+          .replace(/(\/conversations?\/)\d+/i, `$1${convIdStr}`)
+          .replace(/([?&]conversationId=)\d+/i, `$1${convIdStr}`);
+      }
+      try {
+        const uParsed = new URL(mUrl);
+        ['cursor', 'cursorId', 'nextCursor', 'before', 'after', 'pageToken', 'skip', 'offset'].forEach(p => uParsed.searchParams.delete(p));
+        mUrl = uParsed.toString();
+      } catch (e) {}
+      let mBody = capturedMessageListEndpoint.bodyStr || null;
+      if (mBody) {
+        try {
+          const parsed = JSON.parse(mBody);
+          const numCid = Number(cleanId);
+          const numConv = convIdStr ? Number(convIdStr) : numCid;
+          if ('contactId' in parsed) parsed.contactId = Number.isFinite(numCid) ? numCid : cleanId;
+          if ('contact_id' in parsed) parsed.contact_id = Number.isFinite(numCid) ? numCid : cleanId;
+          if ('conversationId' in parsed) parsed.conversationId = Number.isFinite(numConv) ? numConv : (convIdStr || cleanId);
+          if ('id' in parsed) parsed.id = Number.isFinite(numCid) ? numCid : cleanId;
+          ['cursor', 'cursorId', 'nextCursor', 'before', 'after'].forEach(k => { delete parsed[k]; });
+          mBody = JSON.stringify(parsed);
+        } catch (e) {}
+      }
+      if (mUrl.includes(cleanId) || (convIdStr && mUrl.includes(convIdStr)) || (mBody && mBody.includes(cleanId))) {
+        candidates.push({ url: mUrl, method: capturedMessageListEndpoint.method || 'GET', bodyStr: mBody });
+      }
+    }
+    candidates.push(
+      { url: `https://app.respond.io/api/v2/contact/${cleanId}/messages?limit=50&order=desc`, method: 'GET', bodyStr: null },
+      { url: `https://app.respond.io/api/v2/contact/${cleanId}/messages?limit=50`, method: 'GET', bodyStr: null },
+      { url: `https://app.respond.io/messaging/ajax/messages?contactId=${cleanId}&limit=50`, method: 'GET', bodyStr: null }
+    );
+    if (convIdStr) {
+      candidates.push(
+        { url: `https://app.respond.io/api/v2/conversation/${convIdStr}/messages?limit=50&order=desc`, method: 'GET', bodyStr: null },
+        { url: `https://app.respond.io/messaging/ajax/conversation/${convIdStr}/messages?limit=50`, method: 'GET', bodyStr: null }
+      );
+    }
+    const expectedLastMs = Number(opts?.expectedLastMsgMs) || 0;
+    let fallbackSummary = null;
+    for (const cand of candidates) {
+      try {
+        const r = await originalFetch(cand.url, {
+          method: cand.method,
+          headers,
+          credentials: 'include',
+          ...(cand.method === 'POST' && cand.bodyStr ? { body: cand.bodyStr } : {})
+        }).catch(() => null);
+        if (!r || !r.ok) continue;
+        const j = await r.json().catch(() => null);
+        const msgArr = extractMessageArrayFromPayloadBridge(j);
+        if (msgArr && msgArr.length > 0) {
+          const summary = recordContactMessageListForSla(msgArr, cleanId);
+          if (!summary) continue;
+          const newestFetchedMs = Math.max(summary.lastIncomingMs || 0, summary.lastHumanOutgoingMs || 0, summary.lastApiOutgoingMs || 0);
+          if (expectedLastMs && newestFetchedMs && (expectedLastMs - newestFetchedMs) > 60000) {
+            fallbackSummary = fallbackSummary || summary;
+            continue;
+          }
+          return summary;
+        }
+      } catch (e) {}
+    }
+    return fallbackSummary;
+  }
+
+  function extractContactArrayFromListPayloadBridge(data) {
+    if (!data) return null;
+    const candidates = [
+      Array.isArray(data) ? data : null,
+      Array.isArray(data?.items) ? data.items : null,
+      Array.isArray(data?.data) ? data.data : null,
+      Array.isArray(data?.data?.items) ? data.data.items : null,
+      Array.isArray(data?.data?.contacts) ? data.data.contacts : null,
+      Array.isArray(data?.data?.conversations) ? data.data.conversations : null,
+      Array.isArray(data?.data?.rows) ? data.data.rows : null,
+      Array.isArray(data?.contacts) ? data.contacts : null,
+      Array.isArray(data?.conversations) ? data.conversations : null,
+      Array.isArray(data?.rows) ? data.rows : null,
+      Array.isArray(data?.results) ? data.results : null,
+      Array.isArray(data?.list) ? data.list : null
+    ];
+    for (const arr of candidates) {
+      if (!arr || arr.length === 0) continue;
+      const sample = arr.slice(0, 5);
+      const looksLikeContacts = sample.some(it => (
+        it && typeof it === 'object' &&
+        (it.id || it.contactId || it.contact_id || it.contact?.id) &&
+        !(it.traffic && it.messageType && !it.firstName && !it.assigneeUserId && !it.assignee && !it.contact?.id) &&
+        (
+          'assigneeUserId' in it ||
+          'assigneeId' in it ||
+          'assignee_id' in it ||
+          'assignee' in it ||
+          'lastMessage' in it ||
+          'last_message' in it ||
+          'lastIncomingMessageTime' in it ||
+          'last_incoming_message_time' in it ||
+          'firstName' in it ||
+          'first_name' in it ||
+          'conversationStatus' in it ||
+          'unreadCount' in it ||
+          'unread_count' in it ||
+          'unread' in it ||
+          it.contact?.id
+        )
+      ));
+      if (looksLikeContacts) return arr;
+    }
+    return null;
+  }
+
+  function extractNextPaginationFromPayloadBridge(data) {
+    if (!data || typeof data !== 'object') return null;
+    const pg = data.pagination || data.meta?.pagination || data.meta || data.pageInfo || data.data?.pagination || data;
+    const nextUrl = typeof pg?.next === 'string' && pg.next.trim() ? pg.next.trim()
+      : (typeof pg?.nextUrl === 'string' && pg.nextUrl.trim() ? pg.nextUrl.trim()
+        : (typeof data?.links?.next === 'string' && data.links.next.trim() ? data.links.next.trim() : null));
+    const nextCursor = pg?.nextCursor || pg?.next_cursor || pg?.cursor || pg?.cursorId || pg?.nextCursorId ||
+      pg?.nextPageToken || pg?.after || pg?.afterId || pg?.scrollId || pg?.lastKey || pg?.before ||
+      data?.nextCursor || data?.cursor || data?.cursorId || data?.lastKey || data?.next_cursor || null;
+    const nextPage = pg?.nextPage || pg?.next_page || null;
+    const total = Number(pg?.total ?? pg?.totalCount ?? data?.total ?? data?.totalCount ?? NaN);
+    const hasMore = pg?.hasMore === true || pg?.has_more === true || pg?.hasNextPage === true || Boolean(nextUrl || nextCursor || nextPage);
+    return { nextUrl, nextCursor, nextPage, total: Number.isFinite(total) ? total : null, hasMore };
+  }
+
+  function resolveAssigneeFieldsFromItemBridge(item, contactObj, convObj) {
+    const rawAssignee =
+      contactObj.assignee ?? item.assignee ?? convObj?.assignee ??
+      contactObj.assignedTo ?? item.assignedTo ?? convObj?.assignedTo ??
+      contactObj.assignedUser ?? item.assignedUser ?? convObj?.assignedUser ?? null;
+    const assigneeObj = (rawAssignee && typeof rawAssignee === 'object') ? rawAssignee : {};
+    const primitiveAssigneeId = (typeof rawAssignee === 'number' || (typeof rawAssignee === 'string' && /^\d+$/.test(rawAssignee.trim())))
+      ? String(rawAssignee).trim()
+      : '';
+    const rawIdVal =
+      contactObj.assigneeUserId ??
+      contactObj.assignee_user_id ??
+      item.assigneeUserId ??
+      item.assignee_user_id ??
+      convObj?.assigneeUserId ??
+      assigneeObj?.id ??
+      assigneeObj?.userId ??
+      assigneeObj?.uid ??
+      contactObj.assigneeId ??
+      contactObj.assignee_id ??
+      item.assigneeId ??
+      item.assignee_id ??
+      convObj?.assigneeId ??
+      contactObj.assignedToId ??
+      item.assignedToId ??
+      primitiveAssigneeId;
+    const cAssigneeId = (rawIdVal === null || rawIdVal === undefined || rawIdVal === 0 || rawIdVal === '0')
+      ? ''
+      : String(rawIdVal).trim();
+    const primitiveAssigneeName = (typeof rawAssignee === 'string' && !/^\d+$/.test(rawAssignee.trim())) ? rawAssignee : '';
+    const cAssigneeName = [
+      assigneeObj?.displayName || '',
+      assigneeObj?.name || '',
+      assigneeObj?.firstName || '',
+      assigneeObj?.lastName || '',
+      contactObj.assigneeName || '',
+      item.assigneeName || '',
+      primitiveAssigneeName
+    ].join(' ').toLowerCase().trim();
+
+    const hasAssigneeFieldPresence = Boolean(
+      ('assignee' in contactObj) || ('assignee' in item) || (convObj && 'assignee' in convObj) ||
+      ('assigneeUserId' in contactObj) || ('assigneeUserId' in item) || (convObj && 'assigneeUserId' in convObj) ||
+      ('assignee_user_id' in contactObj) || ('assignee_user_id' in item) ||
+      ('assigneeId' in contactObj) || ('assigneeId' in item) || (convObj && 'assigneeId' in convObj) ||
+      ('assignee_id' in contactObj) || ('assignee_id' in item) ||
+      ('assignedTo' in contactObj) || ('assignedTo' in item) ||
+      ('assignedToId' in contactObj) || ('assignedToId' in item)
+    );
+    const isExplicitlyUnassigned = Boolean(
+      rawIdVal === 0 ||
+      rawIdVal === '0' ||
+      cAssigneeName === 'unassigned' ||
+      cAssigneeName === 'sin asignar' ||
+      (hasAssigneeFieldPresence && !cAssigneeId && !cAssigneeName)
+    );
+    return { assigneeObj, cAssigneeId, cAssigneeName, hasAssigneeFieldPresence, isExplicitlyUnassigned };
+  }
+
+  function classifyContactListItemForSlaBridge(item, spaceId, opts = {}) {
+    if (!item || typeof item !== 'object') return null;
+    const contactObj = (item.contact && typeof item.contact === 'object') ? item.contact : item;
+    const rawId = item.contactId ?? item.contact_id ?? contactObj.id ?? item.id;
+    const cId = String(rawId || '').trim();
+    if (!cId || !/^\d+$/.test(cId)) return null;
+
+    const convObj = item.activeConversation || item.conversation || contactObj.activeConversation || contactObj.conversation || item;
+    const statusRaw = String(
+      convObj?.status || contactObj?.status || item.conversationStatus || item.conversation_status || item.status || ''
+    ).toLowerCase().trim();
+    const isClosed = (
+      statusRaw === 'closed' ||
+      statusRaw === 'done' ||
+      statusRaw === 'resolved' ||
+      Boolean(convObj?.isClosed || item.isClosed || item.is_closed || (convObj?.closedAt && statusRaw !== 'open'))
+    );
+
+    const { assigneeObj, cAssigneeId, cAssigneeName, hasAssigneeFieldPresence, isExplicitlyUnassigned } = resolveAssigneeFieldsFromItemBridge(item, contactObj, convObj);
+    const hasExplicitAssigneeInfo = Boolean(cAssigneeId || cAssigneeName || isExplicitlyUnassigned);
+
+    const { uid: myUid } = getVerifiedSlaUserIdentityBridge();
+    const isBotAssignee = Boolean(!isExplicitlyUnassigned && (cAssigneeId || cAssigneeName) && isAiBotIdentityBridge(cAssigneeId, cAssigneeName, assigneeObj));
+    const isMineExplicit = Boolean(
+      !isExplicitlyUnassigned && (
+        (myUid && cAssigneeId && cAssigneeId === myUid) ||
+        (cAssigneeName && isSelfIdentityForSlaBridge(cAssigneeName) && (!myUid || !cAssigneeId || cAssigneeId === myUid))
+      )
+    );
+    const isOtherHuman = Boolean(
+      !isExplicitlyUnassigned &&
+      !isMineExplicit &&
+      !isBotAssignee &&
+      (cAssigneeId || cAssigneeName || isTeammateCheck(cAssigneeName))
+    );
+    const isMine = Boolean(
+      isMineExplicit ||
+      (!hasAssigneeFieldPresence && opts.assumeMineWhenOmitted === true)
+    );
+
+    if (isMineExplicit) rememberOwnedContactIdBridge(cId);
+    else if (isOtherHuman || isExplicitlyUnassigned) forgetOwnedContactIdBridge(cId);
+
+    if (isExplicitlyUnassigned || isOtherHuman || (hasExplicitAssigneeInfo && !isMineExplicit)) {
+      return {
+        kind: 'other',
+        contactId: cId,
+        isMine: false,
+        isMineExplicit: false,
+        isClosed,
+        isUnassigned: isExplicitlyUnassigned,
+        confirmedOther: Boolean(isExplicitlyUnassigned || isOtherHuman || isBotAssignee)
+      };
+    }
+    if (!isMine) {
+      return { kind: 'unknown', contactId: cId, isMine: false, isMineExplicit: false, isClosed };
+    }
+    const contactName = [
+      contactObj.firstName || contactObj.first_name || item.firstName || item.first_name || '',
+      contactObj.lastName || contactObj.last_name || item.lastName || item.last_name || ''
+    ].join(' ').trim() || contactObj.name || item.name || `Lead #${cId}`;
+
+    if (isClosed) {
+      return { kind: 'clear', contactId: cId, isMine: true, isClosed: true, name: contactName };
+    }
+
+    const knownPausaId = workspaceTagsCacheBridge.get('pausa')?.id ?? DEFAULT_PAUSA_TAG_ID_BY_SPACE[String(spaceId || apiSession.spaceId || '384258')] ?? 5179404;
+    const rawTags = Array.isArray(contactObj.tags) ? contactObj.tags
+      : (Array.isArray(item.tags) ? item.tags
+        : (Array.isArray(contactObj.tagIds) ? contactObj.tagIds : (Array.isArray(item.tagIds) ? item.tagIds : [])));
+    const hasPausaTag = rawTags.some(t => {
+      if (typeof t === 'number' && Number.isFinite(t)) return Number(t) === Number(knownPausaId);
+      if (typeof t === 'string' && /^\d+$/.test(t.trim())) return Number(t.trim()) === Number(knownPausaId);
+      if (t && typeof t === 'object') {
+        const tid = t.id ?? t.tagId ?? t._id;
+        if (tid !== undefined && tid !== null && Number(tid) === Number(knownPausaId)) return true;
+      }
+      const label = typeof t === 'string' ? t : (t?.name || t?.label || t?.title || '');
+      return /\bpausa\b/i.test(String(label));
+    });
+
+    const lastMsg = convObj?.lastMessage || item.lastMessage || item.last_message || item.latestMessage || item.lastMsg || contactObj.lastMessage || null;
+    let rawLastTraffic = String(
+      lastMsg?.traffic || lastMsg?.direction || item.lastMessageTraffic || item.last_message_traffic || item.traffic || item.direction || ''
+    ).toLowerCase().trim();
+    if (rawLastTraffic === 'in' || rawLastTraffic === 'inbound' || lastMsg?.isIncoming === true || item.isIncoming === true) rawLastTraffic = 'incoming';
+    if (rawLastTraffic === 'out' || rawLastTraffic === 'outbound' || lastMsg?.isOutgoing === true || item.isOutgoing === true) rawLastTraffic = 'outgoing';
+
+    const lastMsgText = extractMessageTextBridge(lastMsg) || (typeof lastMsg === 'string' ? lastMsg : '');
+    const lastMsgApiKind = classifyAutomatedApiMessageBridge(lastMsgText);
+
+    const lastIncomingMs = parseTimestampMs(
+      contactObj.lastIncomingMessageTime ||
+      contactObj.lastIncomingMessageAt ||
+      contactObj.last_incoming_message_time ||
+      contactObj.last_incoming_message_at ||
+      item.lastIncomingMessageTime ||
+      item.lastIncomingMessageAt ||
+      item.last_incoming_message_time ||
+      item.last_incoming_message_at ||
+      convObj?.lastIncomingMessageTime ||
+      (rawLastTraffic === 'incoming' ? (lastMsg?.createdAt || lastMsg?.timestamp || lastMsg?.sentAt) : null)
+    );
+    const lastOutgoingMs = parseTimestampMs(
+      contactObj.lastOutgoingMessageTime ||
+      contactObj.lastOutgoingMessageAt ||
+      contactObj.last_outgoing_message_time ||
+      contactObj.last_outgoing_message_at ||
+      item.lastOutgoingMessageTime ||
+      item.lastOutgoingMessageAt ||
+      item.last_outgoing_message_time ||
+      item.last_outgoing_message_at ||
+      convObj?.lastOutgoingMessageTime ||
+      (rawLastTraffic === 'outgoing' ? (lastMsg?.createdAt || lastMsg?.timestamp || lastMsg?.sentAt) : null)
+    );
+    const lastMsgMs = parseTimestampMs(
+      lastMsg?.createdAt || lastMsg?.timestamp || lastMsg?.sentAt ||
+      convObj?.lastMessageAt || item.lastMessageTime || item.lastMessageAt ||
+      item.last_message_time || item.last_message_at || contactObj.lastMessageTime ||
+      item.lastActivityTime || item.updatedAt
+    );
+
+    const unreadVal = Number(item.unreadCount ?? item.unread_count ?? item.unread ?? convObj?.unreadCount ?? contactObj.unreadCount ?? 0) || 0;
+    const isExplicitlyUnreplied = Boolean(item.unreplied === true || item.isUnreplied === true || item.is_unreplied === true || unreadVal > 0);
+    const cachedHumanSla = contactHumanSlaCache.get(cId) || null;
+    const now = Date.now();
+    const maxLookbackMs = SLA_MAX_LOOKBACK_BRIDGE_MS;
+
+    const effectiveLastInMs = Math.max(lastIncomingMs || 0, cachedHumanSla?.lastIncomingMs || 0);
+    const newestKnownActivityMs = lastMsgMs || lastOutgoingMs || effectiveLastInMs || parseTimestampMs(item.lastActivityTime || item.lastActivityAt || convObj?.updatedAt || contactObj.lastActivityTime || contactObj.lastActivityAt || contactObj.updatedAt);
+    if (
+      isMessagingWindowClosedForSlaBridge({
+        contactId: cId,
+        contactObj,
+        convObj,
+        lastIncomingMs: effectiveLastInMs
+      }) ||
+      (effectiveLastInMs && (now - effectiveLastInMs) >= maxLookbackMs) ||
+      (newestKnownActivityMs && (now - newestKnownActivityMs) >= maxLookbackMs)
+    ) {
+      return { kind: 'clear', contactId: cId, isMine: true, isWindowClosed: true, name: contactName };
+    }
+
+    if (rawLastTraffic === 'outgoing' && lastMsgApiKind !== 'wait_apology' && !isExplicitlyUnreplied) {
+      return { kind: 'clear', contactId: cId, isMine: true, isMineExplicit, isReplied: true, name: contactName };
+    }
+
+    let isWaiting = false;
+    let waitingSinceMs = null;
+
+    if (rawLastTraffic === 'incoming') {
+      waitingSinceMs = cachedHumanSla?.firstUnrepliedIncomingMs || lastIncomingMs || lastMsgMs || 0;
+      if (waitingSinceMs) isWaiting = true;
+    } else if (rawLastTraffic === 'outgoing' && lastMsgApiKind === 'wait_apology') {
+      const histIn = Math.max(lastIncomingMs || 0, cachedHumanSla?.lastIncomingMs || 0);
+      const histOut = cachedHumanSla?.lastHumanOutgoingMs || 0;
+      if (histIn && histOut && histOut >= histIn) {
+        return { kind: 'clear', contactId: cId, isMine: true, isMineExplicit, isReplied: true, name: contactName };
+      }
+      waitingSinceMs = cachedHumanSla?.firstUnrepliedIncomingMs || histIn || (lastMsgMs ? Math.min(lastMsgMs, now - 120 * 60000) : 0);
+      if (waitingSinceMs) isWaiting = true;
+    } else if (lastIncomingMs && (!lastOutgoingMs || lastIncomingMs > lastOutgoingMs)) {
+      isWaiting = true;
+      waitingSinceMs = cachedHumanSla?.firstUnrepliedIncomingMs || lastIncomingMs;
+    } else if (cachedHumanSla && cachedHumanSla.firstUnrepliedIncomingMs && cachedHumanSla.firstUnrepliedIncomingMs > (cachedHumanSla.lastHumanOutgoingMs || 0)) {
+      isWaiting = true;
+      waitingSinceMs = cachedHumanSla.firstUnrepliedIncomingMs;
+    } else if (lastOutgoingMs && lastIncomingMs && lastOutgoingMs >= lastIncomingMs && lastMsgApiKind !== 'wait_apology' && !isExplicitlyUnreplied) {
+      return { kind: 'clear', contactId: cId, isMine: true, isMineExplicit, isReplied: true, name: contactName };
+    } else if (isExplicitlyUnreplied && (lastIncomingMs || lastMsgMs)) {
+      isWaiting = true;
+      waitingSinceMs = lastIncomingMs || lastMsgMs;
+    }
+
+    if (isWaiting && waitingSinceMs && (effectiveLastInMs ? (now - effectiveLastInMs) < maxLookbackMs : (now - waitingSinceMs) < maxLookbackMs)) {
+      return {
+        kind: 'waiting',
+        contactId: cId,
+        spaceId: String(spaceId || apiSession.spaceId || '384258'),
+        accountUid: myUid,
+        name: contactName,
+        waitingSinceMs,
+        lastIncomingMs: effectiveLastInMs || waitingSinceMs,
+        hasPausaTag,
+        source: 'inbox_preload',
+        isMine: true,
+        isMineExplicit
+      };
+    }
+    if (isWaiting && waitingSinceMs) {
+      return { kind: 'clear', contactId: cId, isMine: true, isWindowClosed: true, name: contactName };
+    }
+
+    const auditPriority = (!rawLastTraffic || lastMsgApiKind === 'wait_apology' || isExplicitlyUnreplied || (lastIncomingMs && lastIncomingMs > (lastOutgoingMs || 0))) ? 1 : 2;
+    return {
+      kind: 'needs_audit',
+      contactId: cId,
+      spaceId: String(spaceId || apiSession.spaceId || '384258'),
+      name: contactName,
+      isMine: true,
+      isMineExplicit,
+      hasPausaTag,
+      auditPriority,
+      activitySig: `${cAssigneeId}|${statusRaw}|${unreadVal}|${lastMsgMs || lastOutgoingMs || lastIncomingMs || 0}|${String(lastMsgText || '').slice(0, 32)}`,
+      lastActivityMs: lastMsgMs || lastOutgoingMs || lastIncomingMs || 0
+    };
+  }
+
+  function isRequestFilteredToMineBridge(url, bodyStr) {
+    const { uid: myUid } = getVerifiedSlaUserIdentityBridge();
+    const combined = `${url || ''} ${bodyStr || ''}`.toLowerCase();
+    if (
+      combined.includes('unassigned') ||
+      combined.includes('inbox=all') ||
+      combined.includes('inboxid=-1') ||
+      combined.includes('inbox_id=-1')
+    ) {
+      return false;
+    }
+    const uidRegex = myUid && /^\d+$/.test(myUid)
+      ? new RegExp(`(?:assigneeuserid|assigneeid|assignee_user_id|assignee_id|userId|"value"\\s*:\\s*\\[?|"assignee"\\s*:\\s*\\[?)(?:=|\\s*:\\s*|"|,|\\s)*${myUid}(?:$|[^0-9])`, 'i')
+      : null;
+    return Boolean(
+      (uidRegex && uidRegex.test(combined)) ||
+      combined.includes('"inbox":"mine"') ||
+      combined.includes('"inboxid":-2') ||
+      combined.includes('"my_inbox"') ||
+      combined.includes('inbox=mine') ||
+      combined.includes('tab=mine') ||
+      combined.includes('assignee=me') ||
+      combined.includes('inboxid=-2') ||
+      combined.includes('inbox_id=-2')
+    );
+  }
+
+  function harvestVuexMineContactIdsBridge(myUid) {
+    const out = [];
+    const uid = String(myUid || '').trim();
+    if (!uid) return out;
+    const now = Date.now();
+    const seen = new Set();
+    const visit = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 4 || out.length >= 200) return;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          if (!item || typeof item !== 'object') continue;
+          const cObj = (item.contact && typeof item.contact === 'object') ? item.contact : item;
+          const cvObj = item.activeConversation || item.conversation || cObj.activeConversation || cObj.conversation || item;
+          const cid = String(item.contactId ?? item.contact_id ?? cObj.id ?? item.id ?? '').trim();
+          if (!cid || !/^\d+$/.test(cid) || seen.has(cid)) continue;
+          const statusRaw = String(cvObj?.status || cObj?.status || item.status || '').toLowerCase().trim();
+          if (statusRaw === 'closed' || statusRaw === 'done' || statusRaw === 'resolved') continue;
+          const { cAssigneeId, cAssigneeName, isExplicitlyUnassigned } = resolveAssigneeFieldsFromItemBridge(item, cObj, cvObj);
+          if (isExplicitlyUnassigned) continue;
+          const isMe = (cAssigneeId && cAssigneeId === uid) || (cAssigneeName && isSelfIdentityForSlaBridge(cAssigneeName) && (!cAssigneeId || cAssigneeId === uid));
+          if (!isMe) continue;
+          const lm = cvObj?.lastMessage || item.lastMessage || cObj.lastMessage || null;
+          const lmTraffic = String(lm?.traffic || lm?.direction || '').toLowerCase();
+          const lmKind = classifyAutomatedApiMessageBridge(extractMessageTextBridge(lm));
+          if (lmTraffic === 'outgoing' && lmKind !== 'wait_apology') continue;
+          const actMs = parseTimestampMs(
+            cObj.lastIncomingMessageTime || item.lastIncomingMessageTime || lm?.createdAt || lm?.timestamp ||
+            cvObj?.lastMessageAt || cvObj?.updatedAt || item.lastActivityTime || cObj.updatedAt
+          );
+          if (actMs && (now - actMs) >= SLA_MAX_LOOKBACK_BRIDGE_MS) continue;
+          seen.add(cid);
+          out.push(cid);
+        }
+        return;
+      }
+      for (const k of Object.keys(node)) {
+        if (/contact|conversation|inbox|thread|list|items|rows/i.test(k)) {
+          visit(node[k], depth + 1);
+        }
+      }
+    };
+    try {
+      const state = window.$app?.$store?.state;
+      if (state) visit(state, 0);
+    } catch (e) {}
+    return out;
+  }
+
+  function inspectPossibleInboxListResponseBridge(url, method, bodyStr, data, source) {
+    const msgArr = extractMessageArrayFromPayloadBridge(data);
+    if (msgArr && msgArr.length > 0) {
+      const fallbackCid = extractContactIdFromSendUrl(url) || extractContactIdFromSendUrl(window.location.href);
+      recordContactMessageListForSla(msgArr, fallbackCid);
+      let fullMsgUrl = String(url);
+      if (fullMsgUrl.startsWith('/')) fullMsgUrl = `https://app.respond.io${fullMsgUrl}`;
+      const msgEp = {
+        url: fullMsgUrl,
+        method: String(method || 'GET').toUpperCase(),
+        bodyStr: typeof bodyStr === 'string' ? bodyStr : null,
+        savedAt: Date.now()
+      };
+      if (/\d{5,}/.test(fullMsgUrl) || (msgEp.bodyStr && /\d{5,}/.test(msgEp.bodyStr))) {
+        capturedMessageListEndpoint = msgEp;
+        try {
+          localStorage.setItem('__radar_msg_list_ep_v1', JSON.stringify(msgEp));
+        } catch (e) {}
+      }
+      return;
+    }
+
+    const { uid: myUid } = getVerifiedSlaUserIdentityBridge();
+    if (!myUid) return;
+    ensureCapturedInboxEndpointForUidBridge(myUid);
+
+    const arr = extractContactArrayFromListPayloadBridge(data);
+    if (!arr || arr.length === 0) return;
+    const isMineFiltered = isRequestFilteredToMineBridge(url, bodyStr);
+    const summary = emitSlaBatchFromContactItemsBridge(arr, source || 'passive_list', apiSession.spaceId, { assumeMineWhenOmitted: isMineFiltered });
+    if (summary.scannedCount > 0) {
+      _slaBootScannedCount = Math.max(_slaBootScannedCount, summary.scannedCount);
+    }
+
+    if ((source === 'fetch_passive' || source === 'xhr_passive') && isMineFiltered && summary.pureMineBatch && arr.length >= 1) {
+      const fullListUrl = String(url).startsWith('/') ? `https://app.respond.io${url}` : String(url);
+      const savedReq = { url: fullListUrl, method: String(method || 'GET').toUpperCase(), bodyStr: typeof bodyStr === 'string' ? bodyStr : null, assumeMineWhenOmitted: true, savedAt: Date.now() };
+      const combinedLower = `${url || ''} ${bodyStr || ''}`.toLowerCase();
+      const isUnrepliedQuery = combinedLower.includes('"unreplied":true') || combinedLower.includes('"isunreplied":true') || combinedLower.includes('unreplied=true');
+      if (isUnrepliedQuery) {
+        capturedUnrepliedMineEndpoint = savedReq;
+        try { localStorage.setItem(`__radar_unreplied_ep_v2_${myUid}`, JSON.stringify(savedReq)); } catch (e) {}
+      } else {
+        capturedInboxListEndpoint = savedReq;
+        _lastSlaPreloadDebug.capturedEndpoint = fullListUrl;
+        try { localStorage.setItem(`__radar_inbox_list_ep_v2_${myUid}`, JSON.stringify(savedReq)); } catch (e) {}
+      }
+    }
+  }
+
+  function emitSlaBatchFromContactItemsBridge(items, source, spaceId, meta = {}) {
+    if (!Array.isArray(items) || items.length === 0) return { waitingCount: 0, clearedCount: 0, scannedCount: 0, pureMineBatch: false, needsAuditList: [] };
+    const { uid: myUidBatch } = getVerifiedSlaUserIdentityBridge();
+    if (!myUidBatch) return { waitingCount: 0, clearedCount: 0, scannedCount: 0, pureMineBatch: false, needsAuditList: [] };
+
+    const waitingItems = [];
+    const closedOrRepliedIds = [];
+    const mineSnapshotContacts = [];
+    const needsAuditList = [];
+    const seenIds = new Set();
+
+    let batchHasOtherOrUnassigned = false;
+    let batchMineExplicitCount = 0;
+    for (const rawIt of items) {
+      if (!rawIt || typeof rawIt !== 'object') continue;
+      const cObj = (rawIt.contact && typeof rawIt.contact === 'object') ? rawIt.contact : rawIt;
+      const cvObj = rawIt.activeConversation || rawIt.conversation || cObj.activeConversation || cObj.conversation || rawIt;
+      const { cAssigneeId, cAssigneeName, isExplicitlyUnassigned } = resolveAssigneeFieldsFromItemBridge(rawIt, cObj, cvObj);
+      if (isExplicitlyUnassigned) {
+        batchHasOtherOrUnassigned = true;
+      } else if (cAssigneeId || cAssigneeName) {
+        const isMe = Boolean(
+          (myUidBatch && cAssigneeId && cAssigneeId === myUidBatch) ||
+          (cAssigneeName && isSelfIdentityForSlaBridge(cAssigneeName) && (!myUidBatch || !cAssigneeId || cAssigneeId === myUidBatch))
+        );
+        if (isMe) batchMineExplicitCount++;
+        else batchHasOtherOrUnassigned = true;
+      }
+    }
+    const effectiveAssumeMine = Boolean(meta.assumeMineWhenOmitted && !batchHasOtherOrUnassigned);
+
+    for (const item of items) {
+      const classified = classifyContactListItemForSlaBridge(item, spaceId, { assumeMineWhenOmitted: effectiveAssumeMine });
+      if (!classified || seenIds.has(classified.contactId)) continue;
+      seenIds.add(classified.contactId);
+      if (classified.isMine && !classified.isClosed) {
+        mineSnapshotContacts.push({
+          contactId: classified.contactId,
+          name: classified.name || `Lead #${classified.contactId}`
+        });
+      }
+      if (slaPreAlertsEnabledBridge) {
+        if (classified.kind === 'waiting') {
+          waitingItems.push(classified);
+          if (_slaBootBufferedWaiting.size < 350) _slaBootBufferedWaiting.set(classified.contactId, classified);
+          _slaBootBufferedCleared.delete(classified.contactId);
+        } else if (classified.kind === 'clear' || (classified.kind === 'other' && classified.confirmedOther)) {
+          closedOrRepliedIds.push(classified.contactId);
+          _slaBootBufferedWaiting.delete(classified.contactId);
+          if (_slaBootBufferedCleared.size < 350) _slaBootBufferedCleared.add(classified.contactId);
+        } else if (classified.kind === 'needs_audit') {
+          needsAuditList.push(classified);
+        }
+      }
+    }
+
+    if (source !== 'fetch_passive' && source !== 'xhr_passive' && !isFlashApartadorActive && effectiveAssumeMine && (mineSnapshotContacts.length > 0 || batchMineExplicitCount > 0)) {
+      window.dispatchEvent(new CustomEvent('RADAR_ASSIGNED_SNAPSHOT_SYNC', {
+        detail: {
+          account: refreshLoggedUserFromApp(false),
+          contacts: mineSnapshotContacts,
+          isMineBatch: Boolean(!batchHasOtherOrUnassigned && (effectiveAssumeMine || batchMineExplicitCount > 0)),
+          spaceId: String(spaceId || apiSession.spaceId || '384258'),
+          syncedAt: Date.now()
+        }
+      }));
+    }
+
+    if (slaPreAlertsEnabledBridge && (waitingItems.length > 0 || closedOrRepliedIds.length > 0 || meta.forceEmit)) {
+      window.dispatchEvent(new CustomEvent('RADAR_SLA_BATCH_SYNC', {
+        detail: {
+          accountUid: myUidBatch,
+          waitingItems,
+          closedOrRepliedIds,
+          scannedCount: seenIds.size,
+          pagesFetched: Number(meta.pagesFetched) || 1,
+          source: source || 'inbox_preload',
+          syncedAt: Date.now()
+        }
+      }));
+    }
+    return {
+      waitingCount: waitingItems.length,
+      clearedCount: closedOrRepliedIds.length,
+      scannedCount: seenIds.size,
+      pureMineBatch: Boolean(!batchHasOtherOrUnassigned && batchMineExplicitCount > 0),
+      needsAuditList
+    };
+  }
+
+  async function preloadSlaInboxWindowBridge({ maxContacts = 350, spaceId = null, force = false, watchedMineIds = [], _continuationWave = 0 } = {}) {
+    if (!slaPreAlertsEnabledBridge && !force) return { ok: false, reason: 'disabled' };
+    refreshLoggedUserFromApp(false);
+    if (!apiSession.verifiedUserId) refreshLoggedUserFromApp(true);
+    const { uid: preUid } = getVerifiedSlaUserIdentityBridge();
+    if (!preUid) {
+      return { ok: false, reason: 'auth_not_ready' };
+    }
+    ensureCapturedInboxEndpointForUidBridge(preUid);
+
+    const cap = Math.max(50, Math.min(450, Number(maxContacts) || 350));
+    const targetSpace = String(spaceId || apiSession.spaceId || '384258');
+    if (_slaPreloadInFlight) return { ok: false, reason: 'in_flight' };
+    if (isFlashApartadorActive && !force) return { ok: false, reason: 'flash_active' };
+    _slaPreloadInFlight = true;
+    if (force && _continuationWave === 0) _slaDeepAuditCache.clear();
+
+    try {
+      const headers = getFastApiHeaders(targetSpace);
+      const myUid = preUid;
+      const myUidNum = /^\d+$/.test(myUid) ? Number(myUid) : null;
+      const collectedMineOpenById = new Map();
+      const collectedClearedById = new Set();
+      const endpointStatuses = [];
+      let rawScannedTotal = 0;
+      let pagesFetched = 0;
+      let usedSource = 'none';
+      let assumeMineForBatch = false;
+
+      const buildNextRequest = (req, data, pageIndex, lastItem, pageLen, forcedParamMode = null) => {
+        const pg = extractNextPaginationFromPayloadBridge(data);
+        const step = Math.max(10, Number(pageLen) || 20);
+        const lastId = lastItem ? String(lastItem.contactId ?? lastItem.contact_id ?? lastItem.contact?.id ?? lastItem.id ?? '').trim() : '';
+        const lastMsgId = lastItem?.lastMessage?.id ?? lastItem?.lastMessageId ?? null;
+        const lastTs = lastItem?.lastMessage?.createdAt || lastItem?.lastMessageTime || lastItem?.lastActivityTime || lastItem?.updatedAt || null;
+
+        if (!forcedParamMode && pg?.nextUrl) {
+          const nextFull = pg.nextUrl.startsWith('/') ? `https://app.respond.io${pg.nextUrl}` : pg.nextUrl;
+          return { url: nextFull, method: req.method, bodyStr: req.bodyStr };
+        }
+        if (req.method === 'POST' && req.bodyStr) {
+          try {
+            const b = JSON.parse(req.bodyStr);
+            if (forcedParamMode === 'skip') { delete b.offset; b.skip = pageIndex * step; return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) }; }
+            if (forcedParamMode === 'page') { delete b.offset; delete b.skip; b.page = pageIndex + 1; return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) }; }
+            if (forcedParamMode === 'cursorId' && lastId) { delete b.offset; b.cursorId = Number(lastId) || lastId; return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) }; }
+            if (pg?.nextCursor) {
+              if ('cursor' in b) b.cursor = pg.nextCursor;
+              else if ('cursorId' in b) b.cursorId = pg.nextCursor;
+              else if ('nextCursor' in b) b.nextCursor = pg.nextCursor;
+              else if ('after' in b) b.after = pg.nextCursor;
+              else if ('afterId' in b) b.afterId = pg.nextCursor;
+              else if ('before' in b) b.before = pg.nextCursor;
+              else b.cursor = pg.nextCursor;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if (pg?.nextPage) {
+              b.page = pg.nextPage;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if (typeof b.offset === 'number') {
+              b.offset += step;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if (typeof b.skip === 'number') {
+              b.skip += step;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if (typeof b.page === 'number') {
+              b.page += 1;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if ('cursorId' in b && lastId) {
+              b.cursorId = Number(lastId) || lastId;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if ('lastId' in b && lastId) {
+              b.lastId = Number(lastId) || lastId;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if ('lastContactId' in b && lastId) {
+              b.lastContactId = Number(lastId) || lastId;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if ('lastMessageId' in b && lastMsgId) {
+              b.lastMessageId = lastMsgId;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if ('lastActivityTime' in b && lastTs) {
+              b.lastActivityTime = lastTs;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+            if (pg?.hasMore || pageLen >= 15) {
+              b.offset = pageIndex * step;
+              return { url: req.url, method: 'POST', bodyStr: JSON.stringify(b) };
+            }
+          } catch (e) {}
+          return null;
+        }
+        try {
+          const u = new URL(req.url);
+          if (forcedParamMode === 'skip') { u.searchParams.delete('offset'); u.searchParams.set('skip', String(pageIndex * step)); return { url: u.toString(), method: 'GET', bodyStr: null }; }
+          if (forcedParamMode === 'page') { u.searchParams.delete('offset'); u.searchParams.delete('skip'); u.searchParams.set('page', String(pageIndex + 1)); return { url: u.toString(), method: 'GET', bodyStr: null }; }
+          if (forcedParamMode === 'cursorId' && lastId) { u.searchParams.delete('offset'); u.searchParams.set('cursorId', lastId); return { url: u.toString(), method: 'GET', bodyStr: null }; }
+          if (pg?.nextCursor) {
+            if (u.searchParams.has('cursorId')) u.searchParams.set('cursorId', String(pg.nextCursor));
+            else if (u.searchParams.has('after')) u.searchParams.set('after', String(pg.nextCursor));
+            else if (u.searchParams.has('before')) u.searchParams.set('before', String(pg.nextCursor));
+            else u.searchParams.set('cursor', String(pg.nextCursor));
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+          if (pg?.nextPage) {
+            u.searchParams.set('page', String(pg.nextPage));
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+          if (u.searchParams.has('offset')) {
+            const curOff = Number(u.searchParams.get('offset')) || 0;
+            u.searchParams.set('offset', String(curOff + step));
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+          if (u.searchParams.has('skip')) {
+            const curSkip = Number(u.searchParams.get('skip')) || 0;
+            u.searchParams.set('skip', String(curSkip + step));
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+          if (u.searchParams.has('page')) {
+            const curPage = Number(u.searchParams.get('page')) || 1;
+            u.searchParams.set('page', String(curPage + 1));
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+          if (u.searchParams.has('cursorId') && lastId) {
+            u.searchParams.set('cursorId', lastId);
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+          if (u.searchParams.has('lastId') && lastId) {
+            u.searchParams.set('lastId', lastId);
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+          if (pg?.hasMore || pageLen >= 15) {
+            u.searchParams.set('offset', String(pageIndex * step));
+            return { url: u.toString(), method: 'GET', bodyStr: null };
+          }
+        } catch (e) {}
+        return null;
+      };
+
+      const runPaginatedEndpoint = async (initialReq, label, assumeMine = false) => {
+        let curReq = initialReq;
+        const maxPages = 28;
+        const maxRawPerEndpoint = 1500;
+        const endpointRawSeenIds = new Set();
+        const seenReqSigs = new Set();
+        let fallbackModes = ['skip', 'page', 'cursorId'];
+        let zeroMineStreak = 0;
+        let lastHttpStatus = 0;
+        let epPages = 0;
+        let epMineAdded = 0;
+
+        for (let page = 1; page <= maxPages && collectedMineOpenById.size < cap && endpointRawSeenIds.size < maxRawPerEndpoint && curReq; page++) {
+          if (isFlashApartadorActive && !force) break;
+          const sig = `${curReq.method}|${curReq.url}|${curReq.bodyStr || ''}`;
+          if (seenReqSigs.has(sig)) break;
+          seenReqSigs.add(sig);
+
+          const res = await originalFetch(curReq.url, {
+            method: curReq.method,
+            headers,
+            credentials: 'include',
+            ...(curReq.method === 'POST' && curReq.bodyStr ? { body: curReq.bodyStr } : {})
+          }).catch(() => null);
+          lastHttpStatus = res ? res.status : 0;
+          if (!res || !res.ok) break;
+
+          const data = await res.json().catch(() => null);
+          const arr = extractContactArrayFromListPayloadBridge(data);
+          if (!arr || arr.length === 0) break;
+
+          epPages++;
+          pagesFetched++;
+          if (page === 1 && arr[0] && typeof arr[0] === 'object') {
+            _lastSlaPreloadDebug.lastSampleKeys = Object.keys(arr[0]).slice(0, 25);
+            _lastSlaPreloadDebug.lastPaginationKeys = data && typeof data === 'object' ? Object.keys(data).slice(0, 15) : [];
+          }
+
+          let newRawInPage = 0;
+          let newMineOpenInPage = 0;
+          let pageHasWithinLookbackItem = false;
+          let pageHasOtherOrUnassigned = false;
+          let lastItem = null;
+          const nowPageMs = Date.now();
+          for (const item of arr) {
+            const cObj = (item?.contact && typeof item.contact === 'object') ? item.contact : item;
+            const cvObj = item?.activeConversation || item?.conversation || cObj?.activeConversation || cObj?.conversation || item;
+            const cid = String(item?.contactId ?? item?.contact_id ?? cObj?.id ?? item?.id ?? '').trim();
+            if (!cid || !/^\d+$/.test(cid)) continue;
+            lastItem = item;
+            if (!endpointRawSeenIds.has(cid)) {
+              endpointRawSeenIds.add(cid);
+              rawScannedTotal++;
+              newRawInPage++;
+            }
+            const statusRaw = String(cvObj?.status || cObj?.status || item?.conversationStatus || item?.status || '').toLowerCase().trim();
+            const isClosed = statusRaw === 'closed' || statusRaw === 'done' || statusRaw === 'resolved' || Boolean(cvObj?.isClosed || item?.isClosed || (cvObj?.closedAt && statusRaw !== 'open'));
+            const itemAgeMs = parseTimestampMs(
+              cObj?.lastIncomingMessageTime || item?.lastIncomingMessageTime ||
+              cvObj?.lastMessage?.createdAt || cvObj?.lastMessage?.timestamp ||
+              item?.lastMessage?.createdAt || item?.lastMessage?.timestamp ||
+              item?.lastActivityTime || cvObj?.updatedAt || cObj?.updatedAt
+            );
+            const isOldOutsideLookback = Boolean(itemAgeMs && (nowPageMs - itemAgeMs) >= SLA_MAX_LOOKBACK_BRIDGE_MS);
+            if (!isOldOutsideLookback) pageHasWithinLookbackItem = true;
+            const { cAssigneeId, cAssigneeName, isExplicitlyUnassigned, hasAssigneeFieldPresence } = resolveAssigneeFieldsFromItemBridge(item, cObj || {}, cvObj);
+            const isMeExplicit = Boolean(
+              !isExplicitlyUnassigned && (
+                (myUid && cAssigneeId && cAssigneeId === myUid) ||
+                (cAssigneeName && isSelfIdentityForSlaBridge(cAssigneeName) && (!myUid || !cAssigneeId || cAssigneeId === myUid))
+              )
+            );
+            const isOther = Boolean(isExplicitlyUnassigned || ((myUid || cAssigneeName) && (cAssigneeId || cAssigneeName) && !isMeExplicit));
+            if (isOther) pageHasOtherOrUnassigned = true;
+            if (isClosed || isOther || isOldOutsideLookback) {
+              collectedClearedById.add(cid);
+              if (isOther) forgetOwnedContactIdBridge(cid);
+              continue;
+            }
+            if (isMeExplicit || (!hasAssigneeFieldPresence && assumeMine)) {
+              if (!collectedMineOpenById.has(cid)) {
+                collectedMineOpenById.set(cid, item);
+                newMineOpenInPage++;
+                epMineAdded++;
+              }
+            }
+          }
+
+          if (label === 'api_contact_list_sorted' && !pageHasWithinLookbackItem) break;
+
+          if (newRawInPage === 0) {
+            if (page === 2 && fallbackModes.length > 0 && lastItem) {
+              const mode = fallbackModes.shift();
+              curReq = buildNextRequest(initialReq, data, 1, lastItem, arr.length, mode);
+              continue;
+            }
+            break;
+          }
+
+          usedSource = label;
+          if (assumeMine && !pageHasOtherOrUnassigned) assumeMineForBatch = true;
+          zeroMineStreak = newMineOpenInPage === 0 ? (zeroMineStreak + 1) : 0;
+          if (collectedMineOpenById.size >= cap) break;
+          if (pageHasOtherOrUnassigned && zeroMineStreak >= 4 && collectedMineOpenById.size >= 40) break;
+
+          curReq = buildNextRequest(curReq, data, page, lastItem, arr.length);
+          if (curReq) await new Promise(r => setTimeout(r, 75));
+        }
+        endpointStatuses.push({ label, status: lastHttpStatus, pages: epPages, raw: endpointRawSeenIds.size, mineAdded: epMineAdded });
+        return endpointRawSeenIds.size;
+      };
+
+      const resetReqToPageZero = (srcReq) => {
+        let capUrl = String(srcReq.url);
+        let capBodyStr = srcReq.bodyStr || null;
+        try {
+          const u = new URL(capUrl);
+          if (u.searchParams.has('offset')) u.searchParams.set('offset', '0');
+          if (u.searchParams.has('skip')) u.searchParams.set('skip', '0');
+          if (u.searchParams.has('page')) u.searchParams.set('page', '1');
+          u.searchParams.delete('cursor');
+          u.searchParams.delete('cursorId');
+          capUrl = u.toString();
+        } catch (e) {}
+        if (capBodyStr) {
+          try {
+            const parsed = JSON.parse(capBodyStr);
+            if ('offset' in parsed) parsed.offset = 0;
+            if ('skip' in parsed) parsed.skip = 0;
+            if ('page' in parsed) parsed.page = 1;
+            delete parsed.cursor;
+            delete parsed.cursorId;
+            delete parsed.nextCursor;
+            capBodyStr = JSON.stringify(parsed);
+          } catch (e) {}
+        }
+        return { url: capUrl, method: srcReq.method || 'GET', bodyStr: capBodyStr };
+      };
+
+      const endpointQueue = [];
+      if (capturedUnrepliedMineEndpoint && capturedUnrepliedMineEndpoint.url) {
+        endpointQueue.push({
+          label: 'captured_mine_unreplied',
+          assumeMine: true,
+          req: resetReqToPageZero(capturedUnrepliedMineEndpoint)
+        });
+      }
+      if (capturedInboxListEndpoint && capturedInboxListEndpoint.url) {
+        const capAssumeMine = Boolean(capturedInboxListEndpoint.assumeMineWhenOmitted || isRequestFilteredToMineBridge(capturedInboxListEndpoint.url, capturedInboxListEndpoint.bodyStr));
+        endpointQueue.push({
+          label: 'captured_inbox',
+          assumeMine: capAssumeMine,
+          req: resetReqToPageZero(capturedInboxListEndpoint)
+        });
+      }
+
+      const filterAnd = [{ category: 'contactField', field: 'status', operator: 'isEqualTo', value: 'open' }];
+      if (myUidNum !== null) {
+        filterAnd.push({ category: 'contactField', field: 'assignee', operator: 'isEqualTo', value: myUidNum });
+      }
+      endpointQueue.push(
+        {
+          label: 'api_contact_list_sorted',
+          assumeMine: false,
+          req: {
+            url: 'https://app.respond.io/api/v2/contact/list?limit=50',
+            method: 'POST',
+            bodyStr: JSON.stringify({ search: '', filter: { $and: filterAnd }, sort: { field: 'lastIncomingMessageTime', order: 'desc' }, limit: 50, offset: 0 })
+          }
+        },
+        {
+          label: 'api_contact_list',
+          assumeMine: false,
+          req: {
+            url: 'https://app.respond.io/api/v2/contact/list?limit=50',
+            method: 'POST',
+            bodyStr: JSON.stringify({ search: '', filter: { $and: filterAnd }, limit: 50, offset: 0 })
+          }
+        },
+        {
+          label: 'api_contact_get',
+          assumeMine: Boolean(myUid),
+          req: {
+            url: `https://app.respond.io/api/v2/contact?limit=50&offset=0&status=open${myUid ? `&assigneeUserId=${encodeURIComponent(myUid)}` : ''}`,
+            method: 'GET',
+            bodyStr: null
+          }
+        },
+        {
+          label: 'api_contacts_get',
+          assumeMine: Boolean(myUid),
+          req: {
+            url: `https://app.respond.io/api/v2/contacts?limit=50&offset=0&status=open${myUid ? `&assigneeId=${encodeURIComponent(myUid)}` : ''}`,
+            method: 'GET',
+            bodyStr: null
+          }
+        }
+      );
+
+      for (const ep of endpointQueue) {
+        if (collectedMineOpenById.size >= cap) break;
+        const prevMineCount = collectedMineOpenById.size;
+        const fetchedRaw = await runPaginatedEndpoint(ep.req, ep.label, ep.assumeMine);
+        const addedMine = collectedMineOpenById.size - prevMineCount;
+        if (fetchedRaw > 0 && addedMine > 0 && ep.assumeMine && ep.label !== 'captured_inbox' && ep.label !== 'captured_mine_unreplied') {
+          capturedInboxListEndpoint = { ...ep.req, assumeMineWhenOmitted: ep.assumeMine, savedAt: Date.now() };
+          try {
+            localStorage.setItem(`__radar_inbox_list_ep_v2_${myUid}`, JSON.stringify(capturedInboxListEndpoint));
+          } catch (e) {}
+        }
+        if (collectedMineOpenById.size >= cap || (ep.label === 'captured_inbox' && collectedMineOpenById.size >= 80)) break;
+      }
+
+      const allMineItems = Array.from(collectedMineOpenById.values());
+      const summary = emitSlaBatchFromContactItemsBridge(allMineItems, usedSource, targetSpace, {
+        pagesFetched,
+        assumeMineWhenOmitted: assumeMineForBatch,
+        forceEmit: true
+      });
+
+      if (collectedClearedById.size > 0 && slaPreAlertsEnabledBridge) {
+        window.dispatchEvent(new CustomEvent('RADAR_SLA_BATCH_SYNC', {
+          detail: {
+            accountUid: myUid,
+            waitingItems: [],
+            closedOrRepliedIds: Array.from(collectedClearedById),
+            scannedCount: Math.max(allMineItems.length, rawScannedTotal),
+            source: usedSource,
+            syncedAt: Date.now()
+          }
+        }));
+      }
+
+      const auditQueue = [...(summary.needsAuditList || [])];
+      const knownMineSet = new Set(allMineItems.map(it => String(it?.contactId ?? it?.contact_id ?? it?.contact?.id ?? it?.id ?? '').trim()));
+      const vuexMineIds = harvestVuexMineContactIdsBridge(myUid);
+      const mergedExtraIds = [];
+      const seenExtraIds = new Set();
+      for (const rawList of [watchedMineIds, vuexMineIds]) {
+        if (!Array.isArray(rawList)) continue;
+        for (const widRaw of rawList) {
+          const wid = String(widRaw || '').trim();
+          if (!wid || !/^\d+$/.test(wid) || seenExtraIds.has(wid)) continue;
+          seenExtraIds.add(wid);
+          mergedExtraIds.push(wid);
+        }
+      }
+      if (mergedExtraIds.length > 0) {
+        let extraAdded = 0;
+        for (const wid of mergedExtraIds) {
+          if (knownMineSet.has(wid) || collectedClearedById.has(wid)) continue;
+          auditQueue.push({
+            kind: 'needs_audit',
+            contactId: wid,
+            spaceId: targetSpace,
+            name: `Lead #${wid}`,
+            isMine: true,
+            isMineExplicit: false,
+            auditPriority: 2,
+            activitySig: `watched_${wid}`,
+            lastActivityMs: 0
+          });
+          if (++extraAdded >= 120) break;
+        }
+      }
+
+      auditQueue.sort((a, b) => ((a.auditPriority || 2) - (b.auditPriority || 2)) || ((b.lastActivityMs || 0) - (a.lastActivityMs || 0)));
+
+      const cachedAuditWaiting = [];
+      const cachedAuditCleared = [];
+      const toFetchAudit = [];
+      const nowAudit = Date.now();
+      for (const cand of auditQueue) {
+        if (cand.lastActivityMs && (nowAudit - cand.lastActivityMs) >= SLA_MAX_LOOKBACK_BRIDGE_MS) {
+          cachedAuditCleared.push(cand.contactId);
+          continue;
+        }
+        const cached = _slaDeepAuditCache.get(cand.contactId);
+        if (cached && cached.activitySig === cand.activitySig && (nowAudit - cached.checkedAt) < 360000) {
+          if (cached.waitingItem) cachedAuditWaiting.push(cached.waitingItem);
+          else cachedAuditCleared.push(cand.contactId);
+        } else {
+          toFetchAudit.push(cand);
+        }
+      }
+
+      const freshAuditWaiting = [];
+      const freshAuditCleared = [];
+      const auditSlice = toFetchAudit.slice(0, 120);
+      const CONCURRENCY = 6;
+      for (let i = 0; i < auditSlice.length; i += CONCURRENCY) {
+        if (isFlashApartadorActive && !force) break;
+        const batch = auditSlice.slice(i, i + CONCURRENCY);
+        await Promise.all(batch.map(async (cand) => {
+          const audit = await verifySingleContactSlaTruthBridge(cand.contactId, cand.spaceId || targetSpace, { forceMessages: true });
+          if (!audit || !audit.ok) return;
+          const confirmedWaitMs = (audit.lastIncomingMs && Number.isFinite(audit.lastIncomingMs) && audit.lastIncomingMs > 0)
+            ? audit.lastIncomingMs
+            : 0;
+          const withinLookback = Boolean(confirmedWaitMs && (Date.now() - confirmedWaitMs) < SLA_MAX_LOOKBACK_BRIDGE_MS);
+          let waitingItem = null;
+          if (
+            audit.isOpen &&
+            audit.isMine &&
+            !audit.isUnassigned &&
+            !audit.isAssignedToOtherHuman &&
+            !audit.isAlreadyReplied &&
+            !audit.isMessagingWindowClosed &&
+            audit.lastDirectionConfirmed &&
+            (audit.lastTraffic === 'incoming' || audit.lastIsWaitApology) &&
+            withinLookback
+          ) {
+            waitingItem = {
+              kind: 'waiting',
+              contactId: cand.contactId,
+              spaceId: cand.spaceId || targetSpace,
+              accountUid: myUid,
+              name: audit.contactName || cand.name || `Lead #${cand.contactId}`,
+              waitingSinceMs: confirmedWaitMs,
+              lastIncomingMs: confirmedWaitMs,
+              hasPausaTag: Boolean(audit.hasPausaTag),
+              source: 'deep_audit',
+              isMine: true,
+              isMineExplicit: true
+            };
+            freshAuditWaiting.push(waitingItem);
+          } else {
+            freshAuditCleared.push(cand.contactId);
+          }
+          _slaDeepAuditCache.set(cand.contactId, {
+            activitySig: cand.activitySig,
+            checkedAt: Date.now(),
+            waitingItem
+          });
+          if (_slaDeepAuditCache.size > 800) {
+            const oldestKey = _slaDeepAuditCache.keys().next().value;
+            if (oldestKey) _slaDeepAuditCache.delete(oldestKey);
+          }
+        }));
+        if (i + CONCURRENCY < auditSlice.length) {
+          await new Promise(r => setTimeout(r, 25));
+        }
+      }
+
+      const combinedAuditWaiting = [...cachedAuditWaiting, ...freshAuditWaiting];
+      const combinedAuditCleared = [...cachedAuditCleared, ...freshAuditCleared];
+      if (slaPreAlertsEnabledBridge && (combinedAuditWaiting.length > 0 || combinedAuditCleared.length > 0)) {
+        window.dispatchEvent(new CustomEvent('RADAR_SLA_BATCH_SYNC', {
+          detail: {
+            accountUid: myUid,
+            waitingItems: combinedAuditWaiting,
+            closedOrRepliedIds: combinedAuditCleared,
+            scannedCount: allMineItems.length,
+            auditedCount: auditSlice.length + cachedAuditWaiting.length + cachedAuditCleared.length,
+            pagesFetched,
+            source: 'deep_audit',
+            syncedAt: Date.now()
+          }
+        }));
+      }
+
+      const remainingAuditCount = Math.max(0, toFetchAudit.length - auditSlice.length);
+      const willContinueWave = Boolean(
+        remainingAuditCount > 0 &&
+        auditSlice.length > 0 &&
+        _continuationWave < 2 &&
+        (!isFlashApartadorActive || force) &&
+        (slaPreAlertsEnabledBridge || force)
+      );
+      if (willContinueWave) {
+        setTimeout(() => {
+          preloadSlaInboxWindowBridge({
+            maxContacts: cap,
+            spaceId: targetSpace,
+            force: Boolean(force),
+            watchedMineIds,
+            _continuationWave: _continuationWave + 1
+          }).catch(() => {});
+        }, 1400);
+      }
+
+      const totalReviewed = allMineItems.length;
+      const totalWaiting = summary.waitingCount + combinedAuditWaiting.length;
+      const totalCleared = summary.clearedCount + collectedClearedById.size + combinedAuditCleared.length;
+      if (
+        pagesFetched === 0 &&
+        totalReviewed === 0 &&
+        endpointStatuses.length > 0 &&
+        endpointStatuses.every(es => es.status === 401 || es.status === 403 || es.status === 0)
+      ) {
+        _lastSlaPreloadDebug.endpointStatuses = endpointStatuses;
+        return { ok: false, reason: 'auth_not_ready', endpointStatuses };
+      }
+      const out = {
+        ok: true,
+        accountUid: myUid,
+        scannedCount: totalReviewed,
+        rawScannedTotal,
+        auditedCount: auditSlice.length,
+        remainingAuditCount,
+        continuationScheduled: willContinueWave,
+        waitingCount: totalWaiting,
+        clearedCount: totalCleared,
+        pagesFetched,
+        source: usedSource,
+        syncedAt: Date.now()
+      };
+      _lastSlaPreloadDebug.lastPreloadResult = out;
+      _lastSlaPreloadDebug.endpointStatuses = endpointStatuses;
+      console.log(`📡 [RespondRadar SLA Preload] Ventana sincronizada (${myUid}): ${totalReviewed} propios abiertos revisados (${auditSlice.length} auditados${remainingAuditCount ? `, ${remainingAuditCount} en cola` : ''}, ${totalWaiting} esperando respuesta) en ${pagesFetched} págs vía ${usedSource}.`);
+      return out;
+    } finally {
+      _slaPreloadInFlight = false;
+    }
+  }
+
+  window.RespondRadarPreloadSla = (maxContacts = 350) => preloadSlaInboxWindowBridge({ maxContacts, spaceId: apiSession.spaceId, force: true });
+  window.RespondRadarSlaDebug = () => {
+    const verified = getVerifiedSlaUserIdentityBridge();
+    return {
+      ..._lastSlaPreloadDebug,
+      bufferedWaitingCount: _slaBootBufferedWaiting.size,
+      deepAuditCacheSize: _slaDeepAuditCache.size,
+      capturedMessageEndpoint: capturedMessageListEndpoint?.url || null,
+      capturedUnrepliedEndpoint: capturedUnrepliedMineEndpoint?.url || null,
+      ownedIdsCount: myOwnedContactIdsBridge.size,
+      verifiedUserId: verified.uid || null,
+      verifiedUserName: verified.name || null,
+      userId: apiSession.userId,
+      userName: apiSession.userName
+    };
+  };
+
+  window.addEventListener('RADAR_SLA_CONSUMER_READY', (e) => {
+    if (!slaPreAlertsEnabledBridge) {
+      _slaBootBufferedWaiting.clear();
+      _slaBootBufferedCleared.clear();
+      return;
+    }
+    const { uid: verifiedUid } = getVerifiedSlaUserIdentityBridge();
+    if (!verifiedUid) return;
+    ensureCapturedInboxEndpointForUidBridge(verifiedUid);
+    const consumerWatchedIds = Array.isArray(e?.detail?.watchedMineIds) ? e.detail.watchedMineIds : [];
+    if (_slaBootBufferedWaiting.size > 0 || _slaBootBufferedCleared.size > 0) {
+      window.dispatchEvent(new CustomEvent('RADAR_SLA_BATCH_SYNC', {
+        detail: {
+          accountUid: verifiedUid,
+          waitingItems: Array.from(_slaBootBufferedWaiting.values()),
+          closedOrRepliedIds: Array.from(_slaBootBufferedCleared),
+          scannedCount: Math.max(_slaBootScannedCount, _slaBootBufferedWaiting.size),
+          pagesFetched: 1,
+          source: 'boot_buffer_replay',
+          syncedAt: Date.now()
+        }
+      }));
+      _slaBootBufferedWaiting.clear();
+      _slaBootBufferedCleared.clear();
+    }
+    if (!_slaPreloadInFlight && !isFlashApartadorActive && _slaBootScannedCount < 40) {
+      setTimeout(() => {
+        preloadSlaInboxWindowBridge({
+          maxContacts: 350,
+          spaceId: apiSession.spaceId,
+          force: false,
+          watchedMineIds: consumerWatchedIds
+        }).catch(() => {});
+      }, 900);
+    }
+  });
+
+  window.addEventListener('RADAR_PRELOAD_SLA_WINDOW', async (e) => {
+    const detail = e.detail || {};
+    const res = await preloadSlaInboxWindowBridge({
+      maxContacts: Number(detail.maxContacts) || 350,
+      spaceId: detail.spaceId || apiSession.spaceId,
+      force: Boolean(detail.force),
+      watchedMineIds: Array.isArray(detail.watchedMineIds) ? detail.watchedMineIds : []
+    });
+    window.dispatchEvent(new CustomEvent('RADAR_PRELOAD_SLA_WINDOW_RESULT', {
+      detail: { requestId: detail.requestId || '', ...res }
+    }));
   });
 
   // -------------------------------------------------------------------------

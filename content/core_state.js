@@ -6,6 +6,9 @@ var radarApartadorMode = 'flash';
 var radarHumanAgileSeconds = 3.0;
 var autoPausaTagEnabled = false;
 var radarGlobalTurnState = { activeLock: null, config: null, userRule: null, broadcast: null, serverNowMs: Date.now() };
+var slaPreAlertsEnabled = true;
+var slaWaitingChats = {};
+var slaOwnerUid = '';
 var radarBadgeMetric = 'leads';
 var radarActivityLogsByAccount = {};
 var radarActiveAccountKey = null;
@@ -386,6 +389,8 @@ try {
   window.addEventListener('RADAR_API_SESSION_UPDATED', (e) => {
     if (e?.detail?.userName) window.__radarSessionUserName = e.detail.userName;
     if (e?.detail?.userId) window.__radarSessionUserId = String(e.detail.userId);
+    if (e?.detail?.verifiedUserId) window.__radarSessionVerifiedUserId = String(e.detail.verifiedUserId);
+    if (e?.detail?.verifiedUserName) window.__radarSessionVerifiedUserName = String(e.detail.verifiedUserName);
   });
 } catch (e) {}
 
@@ -927,9 +932,11 @@ function estimateChatAgeDays(timeStr) {
   return 0;
 }
 
+const SLA_STATE_VERSION = 9;
+
 async function loadStoredData() {
   try {
-    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled', 'radarOperatorName', 'radarApartadorMode', 'radarHumanAgileSeconds', 'autoPausaTagEnabled', 'radarBadgeMetric', 'radarActivityLogsByAccount', 'radarActiveAccountKey', 'radarActivitySyncMetaByAccount', 'radarAssignedSnapshotByAccount', 'radarVpsSyncState']);
+    const data = await chrome.storage.local.get(['watchedLeads', 'phraseTrackedLeads', 'autoAssignQueue', 'dismissedLeads', 'soundEnabled', 'widgetHidden', 'bridgeOnline', 'customTrackingPhrases', 'flashGreetingMessage', 'planPricesConfig', 'flashTriggerKeywords', 'keyboardNavigationEnabled', 'radarOperatorName', 'radarApartadorMode', 'radarHumanAgileSeconds', 'autoPausaTagEnabled', 'slaPreAlertsEnabled', 'slaWaitingChats', 'slaOwnerUid', 'slaStateVersion', 'slaLearnedApiSnippets', 'radarBadgeMetric', 'radarActivityLogsByAccount', 'radarActiveAccountKey', 'radarActivitySyncMetaByAccount', 'radarAssignedSnapshotByAccount', 'radarVpsSyncState']);
     watchedLeads = data.watchedLeads || {};
     phraseTrackedLeads = data.phraseTrackedLeads || {};
     autoAssignQueue = data.autoAssignQueue || {};
@@ -955,6 +962,26 @@ async function loadStoredData() {
     }
     if (data.radarVpsSyncState && typeof data.radarVpsSyncState === 'object') {
       radarVpsSyncState = { ...radarVpsSyncState, ...data.radarVpsSyncState };
+    }
+    slaPreAlertsEnabled = data.slaPreAlertsEnabled !== false;
+    slaOwnerUid = typeof data.slaOwnerUid === 'string' ? data.slaOwnerUid.trim() : '';
+    try {
+      localStorage.setItem('__radar_sla_enabled', slaPreAlertsEnabled ? '1' : '0');
+      window.dispatchEvent(new CustomEvent('RADAR_SET_SLA_PREALERTS_ENABLED', { detail: { enabled: slaPreAlertsEnabled } }));
+    } catch (e) {}
+    if (Array.isArray(data.slaLearnedApiSnippets)) {
+      slaLearnedApiSnippets = data.slaLearnedApiSnippets
+        .filter(item => item && item.kind === 'wait_apology' && typeof item.norm === 'string' && item.norm.length >= 18)
+        .slice(0, 60);
+      syncLearnedApiSnippetsToBridge();
+    }
+    if (data.slaStateVersion !== SLA_STATE_VERSION) {
+      slaWaitingChats = {};
+      await safeStorageSet({ slaWaitingChats, slaLearnedApiSnippets, slaStateVersion: SLA_STATE_VERSION });
+    } else {
+      slaWaitingChats = (data.slaWaitingChats && typeof data.slaWaitingChats === 'object' && !Array.isArray(data.slaWaitingChats))
+        ? { ...data.slaWaitingChats }
+        : {};
     }
     try {
       const storageOp = typeof data.radarOperatorName === 'string' ? data.radarOperatorName.trim() : '';
@@ -1063,16 +1090,177 @@ async function loadStoredData() {
         cleaned = true;
       }
     }
+    for (const slaId of Object.keys(slaWaitingChats)) {
+      const entry = slaWaitingChats[slaId];
+      const windowRefMs = Number(entry?.lastIncomingMs || entry?.waitingSinceMs);
+      if (!entry || !Number.isFinite(Number(entry.waitingSinceMs)) || !Number.isFinite(windowRefMs) || (Date.now() - windowRefMs) >= SLA_MAX_HISTORY_LOOKBACK_MS) {
+        delete slaWaitingChats[slaId];
+        cleaned = true;
+      }
+    }
     if (cleaned) {
-      await safeStorageSet({ watchedLeads, phraseTrackedLeads, autoAssignQueue, dismissedLeads });
+      await safeStorageSet({ watchedLeads, phraseTrackedLeads, autoAssignQueue, dismissedLeads, slaWaitingChats });
     }
 
     if (typeof updateWidgetUI === 'function') updateWidgetUI();
     if (typeof updateChatListBadges === 'function') updateChatListBadges();
+    if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
     if (typeof updateActivityLogPillUI === 'function') updateActivityLogPillUI();
   } catch (e) {
     console.error('Error loading stored data:', e);
   }
+}
+
+// ==========================================
+// SLA PRE-ALERTS: MONITOREO CONTINUO 24/7 & TIERS (VENTANA MÁXIMA 4 DÍAS)
+// ==========================================
+const SLA_MAX_HISTORY_LOOKBACK_MS = 4 * 24 * 60 * 60 * 1000;
+
+const SLA_PREALERT_TIERS = [
+  { tier: 1, minMinutes: 22, label: '22m', targetLabel: '30 min (Aviso Bot)', badge: 'Aviso en ~8m', urgent: false },
+  { tier: 2, minMinutes: 50, label: '50m', targetLabel: '1 hora (2do Aviso)', badge: '1h en ~10m', urgent: false },
+  { tier: 3, minMinutes: 80, label: '1h 20m', targetLabel: '1h 30m (Alerta Alta)', badge: '1h30 en ~10m', urgent: true },
+  { tier: 4, minMinutes: 105, label: '1h 45m', targetLabel: '2 horas (Reasignación)', badge: '¡Pasa en ~15m!', urgent: true }
+];
+
+function computeSlaActiveWaitMs(waitSinceMs, nowMs = Date.now()) {
+  const start = Number(waitSinceMs);
+  const end = Number(nowMs);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return 0;
+  return Math.min(SLA_MAX_HISTORY_LOOKBACK_MS, end - start);
+}
+
+function formatSlaDurationShort(ms) {
+  const totalMin = Math.max(0, Math.floor((Number(ms) || 0) / 60000));
+  if (totalMin < 60) return `${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+function getSlaPreAlertTierInfo(activeWaitMs) {
+  const mins = Math.floor((Number(activeWaitMs) || 0) / 60000);
+  let matched = null;
+  for (const tierDef of SLA_PREALERT_TIERS) {
+    if (mins >= tierDef.minMinutes) {
+      matched = tierDef;
+    }
+  }
+  return matched;
+}
+
+// Clasificador + auto-aprendizaje de mensajes automáticos enviados por API/Bot (NO cuentan como respuesta humana del asesor activo)
+let slaLearnedApiSnippets = [];
+let _slaApiSnippetPersistTimer = null;
+
+const SLA_API_WAIT_APOLOGY_PATTERNS = [
+  /que locura de dia.*(?:perdona|disculpa|demora|espera|respondo|contesto)/i,
+  /que dia tan loco.*(?:perdona|disculpa|demora|espera|respondo|contesto)/i,
+  /(?:perdona|disculpa|perdon por)\s+la\s+(?:demora|espera).*(?:ahorita|en breve|en un momento|en unos minutos|enseguida|con calma|ya casi|ahora)\s+te\s+(?:respondo|contesto)/i,
+  /(?:perdona|disculpa|perdon por)\s+la\s+(?:demora|espera).*(?:te\s+(?:respondo|contesto)\s+con\s+calma)/i,
+  /(?:perdona|disculpa|perdon|disculpame)\s+(?:por\s+)?la\s+(?:demora|espera|tardanza)\b/i,
+  /ahorita\s+te\s+respondo\s+con\s+calma/i,
+  /en\s+(?:breve|un momento|unos minutos)\s+te\s+(?:respondo|contesto)\s+con\s+calma/i
+];
+
+const SLA_API_FOLLOWUP_PATTERNS = [
+  /pudiste\s+(?:ver|revisar)\s+lo\s+que\s+te\b/i,
+  /si\s+te\s+quedo\s+alguna\s+duda[,.\s]*dime\s+y\s+te\s+la\s+resuelvo/i,
+  /\bme\s+quedan\s+\d+\s+plazas\b/i,
+  /si\s+no\s+la\s+vas\s+a\s+querer\s+dimelo.*otra\s+persona/i,
+  /te\s+escribo\s+de\s+nuevo\s+por\s+si\s+(?:no\s+viste|se\s+te\s+paso)/i
+];
+
+function normalizeSlaApiSnippet(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '';
+  return rawText
+    .replace(/^[↙↗↖↘▲▼►◄¡¿"'«»\s]+/, '')
+    .replace(/^(?:tú|tu|you)\s*:\s*/i, '')
+    .replace(/\.{2,}\s*$/, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ')
+    .toLowerCase()
+    .replace(/^(?:ey|hey|hola|buenas)[!,\s]+[a-záéíóúñ]{2,20}[,!.\s]+/i, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function classifyAutomatedApiMessage(rawText) {
+  const norm = normalizeSlaApiSnippet(rawText);
+  if (!norm || norm.length < 14) return null;
+
+  for (const rgx of SLA_API_FOLLOWUP_PATTERNS) {
+    if (rgx.test(norm)) return 'api_followup';
+  }
+  for (const rgx of SLA_API_WAIT_APOLOGY_PATTERNS) {
+    if (rgx.test(norm)) return 'wait_apology';
+  }
+
+  for (const item of slaLearnedApiSnippets) {
+    if (!item || item.kind !== 'wait_apology' || !item.norm || item.norm.length < 18) continue;
+    const target = item.norm;
+    if (norm === target || norm.includes(target) || (norm.length >= 22 && target.startsWith(norm))) {
+      return 'wait_apology';
+    }
+  }
+  return null;
+}
+
+function syncLearnedApiSnippetsToBridge() {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent('RADAR_SYNC_SLA_API_SNIPPETS', {
+      detail: { snippets: slaLearnedApiSnippets.slice(0, 60) }
+    }));
+  } catch (e) {}
+}
+
+function rememberLearnedSlaApiSnippet(rawText, hintKind = '') {
+  const norm = normalizeSlaApiSnippet(rawText);
+  if (!norm || norm.length < 18 || norm.length > 260) return false;
+  // Nunca aprender mensajes de seguimiento ni respuestas de Sales Agent como disculpa de espera
+  for (const rgx of SLA_API_FOLLOWUP_PATTERNS) {
+    if (rgx.test(norm)) return false;
+  }
+  for (const rgx of SLA_API_WAIT_APOLOGY_PATTERNS) {
+    if (rgx.test(norm)) return false;
+  }
+
+  const trimmedNorm = norm.slice(0, 96).trim();
+  if (trimmedNorm.length < 18) return false;
+
+  const isExplicitApology = hintKind === 'wait_apology' ||
+    /(?:perdona|disculpa|perdon|disculpame).*(?:demora|espera|tardanza)|(?:demora|espera|tardanza).*(?:respondo|contesto|atiendo)/i.test(trimmedNorm);
+  if (!isExplicitApology) return false;
+
+  const existing = slaLearnedApiSnippets.find(x => x && (x.norm === trimmedNorm || x.norm.startsWith(trimmedNorm) || trimmedNorm.startsWith(x.norm)));
+  if (existing) {
+    if (existing.kind !== 'wait_apology') {
+      existing.kind = 'wait_apology';
+      syncLearnedApiSnippetsToBridge();
+    }
+    return false;
+  }
+
+  slaLearnedApiSnippets.unshift({
+    norm: trimmedNorm,
+    kind: 'wait_apology',
+    sample: String(rawText || '').trim().slice(0, 120)
+  });
+  if (slaLearnedApiSnippets.length > 60) {
+    slaLearnedApiSnippets = slaLearnedApiSnippets.slice(0, 60);
+  }
+
+  syncLearnedApiSnippetsToBridge();
+  if (!_slaApiSnippetPersistTimer) {
+    _slaApiSnippetPersistTimer = setTimeout(() => {
+      _slaApiSnippetPersistTimer = null;
+      safeStorageSet({ slaLearnedApiSnippets });
+    }, 800);
+  }
+  return true;
 }
 
 // -------------------------------------------------------------------------

@@ -505,14 +505,18 @@ function scanInboxSidebar() {
 
   updateChatListBadges();
 
+  const currentInfo = parseCurrentUrl();
+  const chatCards = document.querySelectorAll('a[href*="/inbox/"], [role="listitem"], [class*="conversation-item"], [class*="chat-item"]');
+  if (typeof scanMineCardsForSla === 'function') {
+    scanMineCardsForSla(chatCards, currentInfo);
+  }
+
   const hasPhrases = Array.isArray(customTrackingPhrases) && customTrackingPhrases.length > 0;
   if (Object.keys(watchedLeads).length === 0 && Object.keys(phraseTrackedLeads).length === 0 && !hasPhrases) return;
 
-  const currentInfo = parseCurrentUrl();
   const isAppFocused = document.hasFocus() && !document.hidden;
   const isWarmup = (Date.now() - CRAWLER_START_TIME) < CRAWLER_WARMUP_MS;
 
-  const chatCards = document.querySelectorAll('a[href*="/inbox/"], [role="listitem"], [class*="conversation-item"], [class*="chat-item"]');
   let hasStorageChanges = false;
   let hasPhraseTrackedChanges = false;
 
@@ -902,14 +906,69 @@ window.addEventListener('RADAR_SOCKET_CHAT_ACTIVITY', async (e) => {
   if (!detail || !detail.contactId) return;
 
   const conversationId = String(detail.contactId);
+  const currentInfo = parseCurrentUrl();
   const isWatched = !!watchedLeads[conversationId];
   const isPhraseTracked = !isWatched && !!phraseTrackedLeads[conversationId];
   const lead = isWatched ? watchedLeads[conversationId] : phraseTrackedLeads[conversationId];
 
-  // Si no es un lead apartado ni trackeado por frase clave, ignorar
+  // Actualizar reloj SLA en 0ms aunque el chat no esté apartado manualmente (solo del usuario activo)
+  if (detail.accountUid && typeof syncSlaAccountOwnership === 'function') {
+    syncSlaAccountOwnership(detail.accountUid);
+  }
+  if (detail.traffic === 'outgoing') {
+    const outApiKind = typeof classifyAutomatedApiMessage === 'function' ? classifyAutomatedApiMessage(detail.text) : null;
+    if (detail.isWaitApology || outApiKind === 'wait_apology') {
+      if (detail.text && typeof rememberLearnedSlaApiSnippet === 'function') {
+        rememberLearnedSlaApiSnippet(detail.text, 'wait_apology');
+      }
+    } else if (typeof clearSlaWaitingChat === 'function') {
+      clearSlaWaitingChat(conversationId, { suppressBackfillMs: 90000 });
+    }
+  } else if (detail.traffic === 'incoming') {
+    if (detail.isOtherHumanAssignee || detail.isUnassigned || (detail.hasExplicitAssignee && !detail.isMineAssignee)) {
+      if (typeof clearSlaWaitingChat === 'function') {
+        clearSlaWaitingChat(conversationId);
+      }
+    } else {
+      const slaSelfNow = typeof getSlaSelfIdentity === 'function' ? getSlaSelfIdentity() : { uid: '' };
+      if (slaSelfNow.uid) {
+        const hasKnownOtherOwner = Boolean(
+          !detail.isMineAssignee &&
+          watchedLeads[conversationId]?.owner &&
+          watchedLeads[conversationId].owner !== 'mine' &&
+          watchedLeads[conversationId].owner !== 'pending'
+        );
+        const isMineDomVisible = !hasKnownOtherOwner && typeof isMineInboxSelected === 'function'
+          && isMineInboxSelected()
+          && Boolean(document.querySelector(`a[href*="/inbox/${conversationId}"]`));
+        const canTrackSla = !hasKnownOtherOwner && Boolean(
+          detail.isMineAssignee ||
+          (!detail.hasExplicitAssignee && (isMineDomVisible || watchedLeads[conversationId]?.owner === 'mine'))
+        );
+        if (canTrackSla && !(watchedLeads[conversationId]?.sale?.isSold) && typeof upsertSlaWaitingChat === 'function') {
+          const parsedMsgMs = detail.createdAt ? Date.parse(detail.createdAt) : NaN;
+          const msgMs = Number.isFinite(parsedMsgMs) ? parsedMsgMs : Date.now();
+          const sup = typeof _slaSuppressedUntilByChat !== 'undefined' ? _slaSuppressedUntilByChat.get(conversationId) : null;
+          if (sup && msgMs > sup.clearedAtMs + 1000) {
+            _slaSuppressedUntilByChat.delete(conversationId);
+          }
+          upsertSlaWaitingChat(conversationId, {
+            spaceId: detail.spaceId || currentInfo.spaceId || '384258',
+            name: detail.name || lead?.name || `Lead #${conversationId}`,
+            waitingSinceMs: msgMs,
+            lastIncomingMs: msgMs,
+            source: detail.isMineAssignee ? 'socket' : 'socket_unverified',
+            verifiedMineAt: detail.isMineAssignee ? Date.now() : 0,
+            allowEarlier: false
+          });
+        }
+      }
+    }
+  }
+
+  // Si no es un lead apartado ni trackeado por frase clave, detener lógica legacy de watchedLeads
   if (!lead) return;
 
-  const currentInfo = parseCurrentUrl();
   const isAppFocused = typeof document !== 'undefined' && document.hasFocus() && !document.hidden;
   const isCurrentActiveChat = currentInfo.conversationId === conversationId && isAppFocused;
 
@@ -2464,6 +2523,1395 @@ async function learnCurrentActiveChat() {
   }
 }
 
+// ==========================================
+// SLA PRE-ALERTS: MONITOREO DE RESPUESTA & ANTI-FALSOS POSITIVOS (MULTI-CUENTA)
+// ==========================================
+const _slaPendingChecks = new Map();
+const _slaLastAuditAtByChat = new Map();
+const _slaSuppressedUntilByChat = new Map();
+let _slaEvalInProgress = false;
+let _slaPersistTimer = null;
+var slaPreloadStats = {
+  scannedCount: 0,
+  auditedCount: 0,
+  waitingCount: 0,
+  pagesFetched: 0,
+  lastSyncAt: 0,
+  inProgress: false,
+  source: ''
+};
+const _slaPendingPreloads = new Map();
+let _slaLastFlashActiveState = false;
+const _slaReportedOwnedIds = new Set();
+
+function getSlaSelfIdentity() {
+  let uid = '';
+  let name = '';
+  try {
+    if (typeof window !== 'undefined') {
+      if (window.__radarSessionVerifiedUserId) uid = String(window.__radarSessionVerifiedUserId).trim();
+      if (window.__radarSessionVerifiedUserName) name = String(window.__radarSessionVerifiedUserName).trim();
+    }
+  } catch (e) {}
+
+  if (!uid || !name) {
+    try {
+      const rawTraits = typeof localStorage !== 'undefined' ? localStorage.getItem('ajs_user_traits') : null;
+      if (rawTraits) {
+        const traits = JSON.parse(rawTraits);
+        if (!uid && (traits?.userId || traits?.id)) {
+          uid = String(traits.userId || traits.id).trim();
+        }
+        if (!name) {
+          name = String(traits?.displayName || traits?.name || traits?.fullName || [traits?.firstName, traits?.lastName].filter(Boolean).join(' ')).trim();
+        }
+      }
+      if (!uid && typeof localStorage !== 'undefined') {
+        const ajsUidRaw = localStorage.getItem('ajs_user_id');
+        if (ajsUidRaw) {
+          const parsedUid = String(ajsUidRaw).replace(/^"|"$/g, '').trim();
+          if (parsedUid && parsedUid !== 'null' && parsedUid !== 'undefined') uid = parsedUid;
+        }
+      }
+      if ((!uid || !name) && typeof localStorage !== 'undefined' && typeof decodeJwtPayloadSafe === 'function') {
+        const rawTok = localStorage.getItem('ID_TOKEN');
+        const payload = rawTok ? decodeJwtPayloadSafe(rawTok) : null;
+        if (payload) {
+          const pUid = payload.userId || payload.user_id || payload.sub;
+          if (!uid && pUid && !String(pUid).includes('|')) uid = String(pUid).trim();
+          if (!name) {
+            name = String(payload.name || [payload.given_name, payload.family_name].filter(Boolean).join(' ')).trim();
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  return { uid, name };
+}
+
+function doesTextMatchSlaSelf(text, slaSelf = null) {
+  if (!text) return false;
+  const selfInfo = slaSelf || getSlaSelfIdentity();
+  const s = String(text).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  const selfName = String(selfInfo?.name || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  if (!selfName) return false;
+  if (s === selfName || s.includes(selfName)) return true;
+  const tokens = selfName.split(/\s+/).filter(Boolean);
+  const first = tokens[0] || '';
+  const last = tokens[tokens.length - 1] || '';
+  if (first.length >= 4 && s.includes(first)) {
+    if (tokens.length >= 2 && last.length >= 3) {
+      const otherLast = /\b(moya|tacuri|montano|reynoso|sibaja|lamar|vega|acevedo|avivar|fogel|rojas|perez|lopez|garcia)\b/.exec(s);
+      if (otherLast && otherLast[1] !== last) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function syncSlaAccountOwnership(verifiedUid) {
+  const cleanUid = String(verifiedUid || '').trim();
+  if (!cleanUid) return;
+  if (typeof slaOwnerUid === 'string' && slaOwnerUid && slaOwnerUid !== cleanUid) {
+    slaWaitingChats = {};
+    _slaLastAuditAtByChat.clear();
+    _slaSuppressedUntilByChat.clear();
+    _slaReportedOwnedIds.clear();
+    slaPreloadStats.scannedCount = 0;
+    slaPreloadStats.auditedCount = 0;
+    slaPreloadStats.waitingCount = 0;
+    slaPreloadStats.lastSyncAt = 0;
+    slaOwnerUid = cleanUid;
+    safeStorageSet({ slaWaitingChats: {}, slaOwnerUid });
+    if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+    return;
+  }
+  if (!slaOwnerUid) {
+    slaOwnerUid = cleanUid;
+    safeStorageSet({ slaOwnerUid });
+  }
+}
+
+function getOpenChatSlaAssigneeState() {
+  const assignmentContainer = typeof document !== 'undefined' ? document.querySelector('[data-pendo="messages-assignment"]') : null;
+  const slaSelf = getSlaSelfIdentity();
+  if (assignmentContainer && (slaSelf.uid || slaSelf.name)) {
+    const triggerEl = assignmentContainer.querySelector('[variant="trigger"][label], [label], button');
+    const fullAssignText = [
+      triggerEl?.getAttribute?.('label') || '',
+      assignmentContainer.getAttribute?.('title') || '',
+      assignmentContainer.getAttribute?.('aria-label') || '',
+      assignmentContainer.innerText || '',
+      ...Array.from(assignmentContainer.querySelectorAll('img[alt]')).map(i => i.alt || '')
+    ].join(' ').toLowerCase().trim();
+
+    if (slaSelf.uid) {
+      const avatarImgs = Array.from(assignmentContainer.querySelectorAll('img[src]'));
+      for (const img of avatarImgs) {
+        const m = (img.getAttribute('src') || '').match(/\/avatar\/(\d+)\b/);
+        if (m && m[1]) {
+          const isMe = String(m[1]) === slaSelf.uid;
+          return {
+            isMine: isMe,
+            isOtherHuman: !isMe,
+            isUnassigned: false,
+            isSalesAgent: false
+          };
+        }
+      }
+    }
+    if (fullAssignText && doesTextMatchSlaSelf(fullAssignText, slaSelf)) {
+      return { isMine: true, isOtherHuman: false, isUnassigned: false, isSalesAgent: false };
+    }
+  }
+  return typeof getOpenChatAssigneeStatus === 'function' ? getOpenChatAssigneeStatus() : null;
+}
+
+function triggerSlaInboxWindowPreload(maxContacts = 350, force = false) {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (typeof slaPreAlertsEnabled !== 'undefined' && !slaPreAlertsEnabled) return Promise.resolve(null);
+  if (!force && typeof isFlashRunningNow === 'function' && isFlashRunningNow()) return Promise.resolve(null);
+  if (slaPreloadStats.inProgress) return Promise.resolve(null);
+
+  const now = Date.now();
+  if (!force && slaPreloadStats.lastSyncAt && (now - slaPreloadStats.lastSyncAt < 25000)) {
+    return Promise.resolve(slaPreloadStats);
+  }
+
+  slaPreloadStats.inProgress = true;
+  if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+
+  return new Promise((resolve) => {
+    const requestId = `sla_preload_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    const timer = setTimeout(() => {
+      if (_slaPendingPreloads.has(requestId)) {
+        _slaPendingPreloads.delete(requestId);
+        slaPreloadStats.inProgress = false;
+        if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+        resolve(null);
+      }
+    }, 32000);
+
+    _slaPendingPreloads.set(requestId, (res) => {
+      clearTimeout(timer);
+      slaPreloadStats.inProgress = false;
+      if (res && res.ok) {
+        if (res.accountUid) syncSlaAccountOwnership(res.accountUid);
+        slaPreloadStats.scannedCount = Number(res.scannedCount) || slaPreloadStats.scannedCount;
+        if (res.auditedCount !== undefined) slaPreloadStats.auditedCount = Number(res.auditedCount) || 0;
+        slaPreloadStats.waitingCount = Number(res.waitingCount) || 0;
+        slaPreloadStats.pagesFetched = Number(res.pagesFetched) || 0;
+        slaPreloadStats.lastSyncAt = Number(res.syncedAt) || Date.now();
+        slaPreloadStats.source = res.source || '';
+      } else if (res && res.reason === 'auth_not_ready') {
+        slaPreloadStats.lastSyncAt = 0;
+      }
+      if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+      resolve(res);
+    });
+
+    const curSpace = (typeof parseCurrentUrl === 'function' ? parseCurrentUrl().spaceId : null) || '384258';
+    const collectedIds = new Set();
+    if (typeof slaWaitingChats === 'object' && slaWaitingChats) {
+      for (const k of Object.keys(slaWaitingChats)) {
+        if (k && /^\d+$/.test(k)) collectedIds.add(k);
+      }
+    }
+    for (const rid of _slaReportedOwnedIds) {
+      if (rid && /^\d+$/.test(rid)) collectedIds.add(rid);
+    }
+    if (typeof document !== 'undefined') {
+      const domCards = document.querySelectorAll('a[href*="/inbox/"]');
+      for (const dc of domCards) {
+        const dcId = typeof extractCardConversationId === 'function' ? extractCardConversationId(dc) : null;
+        if (!dcId || !/^\d+$/.test(dcId)) continue;
+        if (hasCardClosedSignal(dc)) continue;
+        const dcTimeTxt = (dc.querySelector?.('time, [class*="time"], [data-pw*="time"], [class*="date"]')?.innerText || (typeof extractCardTime === 'function' ? extractCardTime(dc.innerText || '') : '') || '').toLowerCase().trim();
+        const dcMins = typeof parseTimeMinutesAgo === 'function' ? parseTimeMinutesAgo(dcTimeTxt) : null;
+        if (dcMins !== null && dcMins >= 5760) continue;
+        const st = getCardSlaAssigneeState(dc, watchedLeads[dcId]);
+        if (st === 'mine' || (st !== 'other' && isMineInboxSelected())) {
+          collectedIds.add(dcId);
+        }
+      }
+    }
+    if (typeof watchedLeads === 'object' && watchedLeads) {
+      const maxLookback = typeof SLA_MAX_HISTORY_LOOKBACK_MS === 'number' ? SLA_MAX_HISTORY_LOOKBACK_MS : (4 * 24 * 60 * 60 * 1000);
+      for (const id of Object.keys(watchedLeads)) {
+        const wl = watchedLeads[id];
+        if (!id || !/^\d+$/.test(id) || wl?.owner !== 'mine' || wl?.sale?.isSold) continue;
+        const wlRefMs = Number(wl.lastIncomingTime || wl.timestamp || wl.updatedAt || wl.createdAt || 0);
+        if (!wlRefMs || (now - wlRefMs) >= maxLookback) continue;
+        collectedIds.add(id);
+      }
+    }
+    const watchedMineIds = Array.from(collectedIds).slice(0, 220);
+    window.dispatchEvent(new CustomEvent('RADAR_PRELOAD_SLA_WINDOW', {
+      detail: { requestId, maxContacts, spaceId: curSpace, force, watchedMineIds }
+    }));
+  });
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('RADAR_PRELOAD_SLA_WINDOW_RESULT', (e) => {
+    const detail = e.detail || {};
+    if (detail.accountUid) syncSlaAccountOwnership(detail.accountUid);
+    const reqId = detail.requestId;
+    if (reqId && _slaPendingPreloads.has(reqId)) {
+      const resolver = _slaPendingPreloads.get(reqId);
+      _slaPendingPreloads.delete(reqId);
+      resolver(detail);
+    } else if (detail.ok) {
+      slaPreloadStats.inProgress = false;
+      slaPreloadStats.scannedCount = Math.max(slaPreloadStats.scannedCount, Number(detail.scannedCount) || 0);
+      slaPreloadStats.lastSyncAt = Number(detail.syncedAt) || Date.now();
+      slaPreloadStats.source = detail.source || slaPreloadStats.source;
+      if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+    }
+  });
+
+  window.addEventListener('RADAR_SET_FLASH_ACTIVE', (e) => {
+    const nextActive = Boolean(e.detail?.active);
+    if (_slaLastFlashActiveState && !nextActive) {
+      setTimeout(() => {
+        triggerSlaInboxWindowPreload(350, false).then(() => {
+          if (typeof evaluateSlaPreAlerts === 'function') evaluateSlaPreAlerts();
+        }).catch(() => {});
+      }, 2000);
+    }
+    _slaLastFlashActiveState = nextActive;
+  });
+
+  window.addEventListener('RADAR_SLA_LIVE_ACTIVITY', (e) => {
+    if (typeof slaPreAlertsEnabled !== 'undefined' && !slaPreAlertsEnabled) return;
+    const detail = e.detail || {};
+    if (detail.accountUid) syncSlaAccountOwnership(detail.accountUid);
+    const cId = String(detail.contactId || '').trim();
+    if (!cId || detail.traffic !== 'incoming') return;
+    if (detail.isOtherHumanAssignee || detail.isUnassigned || (detail.hasExplicitAssignee && !detail.isMineAssignee)) {
+      clearSlaWaitingChat(cId);
+      return;
+    }
+    const slaSelf = getSlaSelfIdentity();
+    if (!slaSelf.uid && !detail.isMineAssignee) return;
+
+    const hasKnownOtherOwner = Boolean(
+      !detail.isMineAssignee &&
+      watchedLeads[cId]?.owner &&
+      watchedLeads[cId].owner !== 'mine' &&
+      watchedLeads[cId].owner !== 'pending'
+    );
+    if (hasKnownOtherOwner || watchedLeads[cId]?.sale?.isSold) return;
+
+    const isMineLive = Boolean(
+      detail.isMineAssignee ||
+      (!detail.hasExplicitAssignee && (
+        (typeof isMineInboxSelected === 'function' && isMineInboxSelected() && Boolean(document.querySelector(`a[href*="/inbox/${cId}"]`))) ||
+        watchedLeads[cId]?.owner === 'mine'
+      ))
+    );
+    if (!isMineLive) return;
+
+    const msgMs = Number(detail.msgMs) || (detail.createdAt ? Date.parse(detail.createdAt) : Date.now()) || Date.now();
+    const sup = _slaSuppressedUntilByChat.get(cId);
+    if (sup && msgMs > sup.clearedAtMs + 1000) {
+      _slaSuppressedUntilByChat.delete(cId);
+    }
+    upsertSlaWaitingChat(cId, {
+      spaceId: detail.spaceId || '384258',
+      name: detail.name || watchedLeads[cId]?.name || phraseTrackedLeads[cId]?.name || `Lead #${cId}`,
+      waitingSinceMs: msgMs,
+      lastIncomingMs: msgMs,
+      source: detail.isMineAssignee ? 'socket' : 'socket_unverified',
+      verifiedMineAt: detail.isMineAssignee ? Date.now() : 0,
+      allowEarlier: false
+    });
+  });
+
+  window.addEventListener('RADAR_SLA_BATCH_SYNC', (e) => {
+    if (typeof slaPreAlertsEnabled !== 'undefined' && !slaPreAlertsEnabled) return;
+    const detail = e.detail || {};
+    if (detail.accountUid) syncSlaAccountOwnership(detail.accountUid);
+    const waitingItems = Array.isArray(detail.waitingItems) ? detail.waitingItems : [];
+    const closedOrRepliedIds = Array.isArray(detail.closedOrRepliedIds) ? detail.closedOrRepliedIds : [];
+    const now = Date.now();
+    const autoPausaOn = typeof isAutoPausaTagEnabled === 'function' && isAutoPausaTagEnabled();
+
+    for (const cidRaw of closedOrRepliedIds) {
+      const cid = String(cidRaw || '').trim();
+      if (cid && typeof slaWaitingChats !== 'undefined' && slaWaitingChats[cid]) {
+        clearSlaWaitingChat(cid, { suppressBackfillMs: 45000 });
+      }
+    }
+
+    for (const item of waitingItems) {
+      const cid = String(item?.contactId || '').trim();
+      if (!cid || watchedLeads[cid]?.sale?.isSold) continue;
+      const waitMs = Number(item.waitingSinceMs);
+      if (!Number.isFinite(waitMs) || waitMs <= 0) continue;
+      const sup = _slaSuppressedUntilByChat.get(cid);
+      if (sup && now < sup.untilMs && waitMs <= sup.clearedAtMs + 60000) continue;
+      const incomingRefMs = Number(item.lastIncomingMs) || waitMs;
+      if ((now - incomingRefMs) >= SLA_MAX_HISTORY_LOOKBACK_MS) {
+        if (typeof slaWaitingChats !== 'undefined' && slaWaitingChats[cid]) {
+          clearSlaWaitingChat(cid, { suppressBackfillMs: 12 * 3600000 });
+        }
+        continue;
+      }
+
+      const entry = upsertSlaWaitingChat(cid, {
+        spaceId: item.spaceId || '384258',
+        name: item.name || watchedLeads[cid]?.name || phraseTrackedLeads[cid]?.name || `Lead #${cid}`,
+        waitingSinceMs: waitMs,
+        lastIncomingMs: Number(item.lastIncomingMs) || waitMs,
+        source: item.source || (item.isMineExplicit ? 'inbox_preload' : 'inbox_preload_inferred'),
+        verifiedMineAt: item.isMineExplicit ? now : 0,
+        allowEarlier: true
+      });
+      if (entry && item.hasPausaTag && !autoPausaOn) {
+        entry.hasPausaTag = true;
+        entry.pausedUntilMs = Math.max(entry.pausedUntilMs || 0, now + 2 * 60 * 60 * 1000);
+        scheduleSlaPersist();
+      }
+    }
+
+    if (Number(detail.scannedCount) > 0) {
+      const keepMax = detail.source === 'fetch_passive' || detail.source === 'xhr_passive' || detail.source === 'deep_audit';
+      slaPreloadStats.scannedCount = Math.max(keepMax ? slaPreloadStats.scannedCount : 0, Number(detail.scannedCount) || 0);
+      if (detail.auditedCount !== undefined) {
+        slaPreloadStats.auditedCount = Number(detail.auditedCount) || slaPreloadStats.auditedCount;
+      }
+      slaPreloadStats.lastSyncAt = Number(detail.syncedAt) || now;
+      if (detail.source !== 'deep_audit') slaPreloadStats.source = detail.source || slaPreloadStats.source;
+    }
+    if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+  });
+
+  window.addEventListener('RADAR_CHECK_CONTACT_SLA_RESULT', (e) => {
+    const detail = e.detail || {};
+    const reqId = detail.requestId;
+    if (reqId && _slaPendingChecks.has(reqId)) {
+      const resolver = _slaPendingChecks.get(reqId);
+      _slaPendingChecks.delete(reqId);
+      resolver(detail);
+    }
+  });
+
+  window.addEventListener('RADAR_SLA_OUTGOING_SEEN', (e) => {
+    const cId = String(e.detail?.contactId || '').trim();
+    if (cId) clearSlaWaitingChat(cId, { suppressBackfillMs: 90000 });
+  });
+
+  window.addEventListener('RADAR_SLA_API_OUTGOING_SEEN', (e) => {
+    const detail = e.detail || {};
+    if (detail.accountUid) syncSlaAccountOwnership(detail.accountUid);
+    const cId = String(detail.contactId || '').trim();
+    if (detail.text && typeof rememberLearnedSlaApiSnippet === 'function') {
+      rememberLearnedSlaApiSnippet(detail.text, detail.kind || 'api_learned');
+    }
+    if (detail.passiveLearnOnly || !cId || detail.isOtherHumanAssignee) return;
+    if (typeof slaPreAlertsEnabled !== 'undefined' && !slaPreAlertsEnabled) return;
+    const slaSelf = getSlaSelfIdentity();
+    if (!slaSelf.uid && !detail.isMineAssignee) return;
+    if (detail.kind === 'wait_apology' && !(watchedLeads[cId]?.sale?.isSold)) {
+      const isMineDomVisible = typeof isMineInboxSelected === 'function'
+        && isMineInboxSelected()
+        && Boolean(document.querySelector(`a[href*="/inbox/${cId}"]`));
+      const isOwnedBySelf = Boolean(
+        detail.isMineAssignee ||
+        (typeof slaWaitingChats !== 'undefined' && slaWaitingChats[cId]) ||
+        watchedLeads[cId]?.owner === 'mine' ||
+        phraseTrackedLeads[cId] ||
+        isMineDomVisible
+      );
+      if (isOwnedBySelf && typeof slaWaitingChats !== 'undefined' && !slaWaitingChats[cId]) {
+        const currentInfo = typeof parseCurrentUrl === 'function' ? parseCurrentUrl() : {};
+        const estSinceMs = Date.now() - 120 * 60000;
+        upsertSlaWaitingChat(cId, {
+          spaceId: currentInfo.spaceId || watchedLeads[cId]?.spaceId || '384258',
+          name: watchedLeads[cId]?.name || phraseTrackedLeads[cId]?.name || `Lead #${cId}`,
+          waitingSinceMs: estSinceMs,
+          lastIncomingMs: estSinceMs,
+          source: 'api_apology',
+          allowEarlier: false
+        });
+      }
+    }
+  });
+
+  window.addEventListener('RADAR_SOCKET_CONV_CLOSED', (e) => {
+    const cId = String(e.detail?.contactId || '').trim();
+    if (cId) clearSlaWaitingChat(cId, { suppressBackfillMs: 120000 });
+  });
+
+  window.addEventListener('RADAR_SOCKET_CONV_REASSIGNED', (e) => {
+    const detail = e.detail || {};
+    if (detail.accountUid) syncSlaAccountOwnership(detail.accountUid);
+    const cId = String(detail.contactId || '').trim();
+    if (!cId) return;
+    if (detail.isOtherHumanAssignee || (!detail.isMineAssignee && String(detail.actType || '').includes('unassign'))) {
+      clearSlaWaitingChat(cId, { suppressBackfillMs: 60000 });
+    }
+  });
+
+  window.addEventListener('RADAR_SLA_MENTION_DETECTED', async (e) => {
+    if (typeof slaPreAlertsEnabled !== 'undefined' && !slaPreAlertsEnabled) return;
+    if (isFlashRunningNow()) return;
+
+    const detail = e.detail || {};
+    if (detail.accountUid) syncSlaAccountOwnership(detail.accountUid);
+    const mentionedList = Array.isArray(detail.mentionedLeads) && detail.mentionedLeads.length > 0
+      ? detail.mentionedLeads
+      : (detail.contactId ? [{
+          contactId: String(detail.contactId).trim(),
+          contactName: detail.contactName || `Lead #${detail.contactId}`,
+          reportedMinutes: Number(detail.reportedMinutes) || 30
+        }] : []);
+    if (mentionedList.length === 0) return;
+
+    const autoPausaOn = typeof isAutoPausaTagEnabled === 'function' && isAutoPausaTagEnabled();
+
+    for (const item of mentionedList) {
+      const cId = String(item.contactId || '').trim();
+      if (!cId) continue;
+
+      if (detail.isOtherHumanAssignee && !detail.isMentionForSelf) {
+        clearSlaWaitingChat(cId);
+        continue;
+      }
+
+      const isTrackedOwned = Boolean(
+        detail.isMentionForSelf ||
+        detail.isMineAssignee ||
+        (typeof slaWaitingChats !== 'undefined' && slaWaitingChats[cId]) ||
+        watchedLeads[cId]?.owner === 'mine'
+      );
+      if (!isTrackedOwned) continue;
+
+      const audit = await verifyContactSlaViaBridge(cId, detail.spaceId);
+      if (shouldClearSlaFromAudit(audit)) {
+        clearSlaWaitingChat(cId, audit.isMessagingWindowClosed ? { suppressBackfillMs: 12 * 3600000 } : undefined);
+        continue;
+      }
+      if (audit && audit.ok) {
+        if (audit.hasPausaTag && !autoPausaOn) {
+          const entry = slaWaitingChats[cId] || upsertSlaWaitingChat(cId, { name: audit.contactName || item.contactName, source: 'mention' });
+          if (entry) {
+            entry.hasPausaTag = true;
+            entry.pausedUntilMs = Date.now() + 2 * 60 * 60 * 1000;
+            scheduleSlaPersist();
+            if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+          }
+          continue;
+        }
+      }
+
+      const repMin = Number(item.reportedMinutes) || Number(detail.reportedMinutes) || 30;
+      const estWaitMs = repMin * 60000;
+      const entry = upsertSlaWaitingChat(cId, {
+        name: (audit && audit.contactName) || item.contactName || `Lead #${cId}`,
+        waitingSinceMs: (audit && audit.lastIncomingMs && Number.isFinite(audit.lastIncomingMs))
+          ? Math.min(audit.lastIncomingMs, Date.now() - estWaitMs)
+          : (Date.now() - estWaitMs),
+        lastIncomingMs: (audit && audit.lastIncomingMs) || (Date.now() - estWaitMs),
+        source: 'mention',
+        allowEarlier: true
+      });
+      if (!entry || (entry.pausedUntilMs && Date.now() < entry.pausedUntilMs) || (entry.hasPausaTag && !autoPausaOn)) continue;
+
+      entry.lastTierAlerted = Math.max(entry.lastTierAlerted || 0, repMin >= 90 ? 4 : (repMin >= 60 ? 3 : 2));
+      scheduleSlaPersist();
+
+      const mentionTier = {
+        tier: repMin >= 90 ? 4 : (repMin >= 60 ? 3 : 2),
+        minMinutes: repMin,
+        label: `${repMin}m (Mención Bot)`,
+        targetLabel: repMin >= 90 ? '¡Reasignación a las 2h!' : '¡Aviso del Bot recibido!',
+        badge: `Bot @ ${repMin}m`,
+        urgent: true,
+        isBotMention: true
+      };
+      fireSlaPreAlert(entry, mentionTier, computeSlaActiveWaitMs(entry.waitingSinceMs, Date.now()));
+    }
+  });
+
+  setTimeout(() => {
+    try {
+      window.dispatchEvent(new CustomEvent('RADAR_SLA_CONSUMER_READY'));
+    } catch (e) {}
+  }, 150);
+}
+
+function isUnrepliedFilterActive() {
+  if (typeof document === 'undefined') return false;
+  const switchRoot = document.querySelector('[data-pendo="inbox-unreplied"]');
+  if (!switchRoot) return false;
+  const cb = switchRoot.querySelector('input[type="checkbox"]');
+  if (cb) return Boolean(cb.checked || cb.getAttribute('aria-checked') === 'true');
+  return Boolean(switchRoot.querySelector('[aria-checked="true"]') || switchRoot.getAttribute('aria-checked') === 'true');
+}
+
+function getCardSlaAssigneeState(card, watched) {
+  const assigneeEl = card ? card.querySelector('[data-pw="messages-conversation-item-assignee"]') : null;
+  if (!assigneeEl) {
+    return watched?.owner && watched.owner !== 'mine' && watched.owner !== 'pending' ? 'other' : 'unknown';
+  }
+
+  const slaSelf = getSlaSelfIdentity();
+  const selfUid = slaSelf.uid;
+  const avatarUserIds = [];
+  assigneeEl.querySelectorAll('img[src]').forEach((img) => {
+    const src = img.getAttribute('src') || '';
+    const match = src.match(/\/avatar\/(\d+)\b/);
+    if (match && match[1]) avatarUserIds.push(String(match[1]));
+  });
+  if (selfUid && avatarUserIds.length > 0) {
+    return avatarUserIds.some(uid => uid === selfUid) ? 'mine' : 'other';
+  }
+
+  const assigneeAttrs = [
+    assigneeEl.getAttribute('title') || '',
+    assigneeEl.getAttribute('aria-label') || '',
+    assigneeEl.getAttribute('data-tooltip') || '',
+    assigneeEl.innerText || '',
+    ...Array.from(assigneeEl.querySelectorAll('img[alt]')).map(i => i.alt || ''),
+    ...Array.from(assigneeEl.querySelectorAll('[title]')).map(i => i.title || '')
+  ].join(' ').toLowerCase().trim();
+
+  if (
+    assigneeEl.querySelector('.icon-custom-user-square-bold, [class*="robot"], [class*="ai-agent"], [data-id*="ai-agent"], [class*="unassign"], [class*="user-off"], [class*="account-off"], [class*="user-remove"], [class*="user-plus"]') ||
+    assigneeAttrs.includes('sales agent') ||
+    assigneeAttrs.includes('sales_agent') ||
+    assigneeAttrs.includes('ai agent') ||
+    assigneeAttrs.includes('bot') ||
+    assigneeAttrs.includes('sin asignar') ||
+    assigneeAttrs.includes('unassigned')
+  ) {
+    return 'other';
+  }
+
+  if (assigneeAttrs && doesTextMatchSlaSelf(assigneeAttrs, slaSelf)) {
+    return 'mine';
+  }
+
+  if (assigneeAttrs && typeof isTeammateName === 'function' && isTeammateName(assigneeAttrs)) {
+    return 'other';
+  }
+
+  if (watched?.owner && watched.owner !== 'mine' && watched.owner !== 'pending') {
+    return 'other';
+  }
+
+  const hasAnyImg = Boolean(assigneeEl.querySelector('img[src]'));
+  if (!hasAnyImg && !isMineInboxSelected()) {
+    return 'other';
+  }
+
+  return 'unknown';
+}
+
+function getCardPreviewSnippetText(card, cardName) {
+  const previewEl = card?.querySelector ? card.querySelector('[data-pw="messages-conversation-item-preview"]') : null;
+  const domPreview = String(previewEl?.innerText || previewEl?.textContent || '').trim();
+  if (domPreview) return domPreview;
+
+  const cardText = card?.innerText || '';
+  const lines = cardText.split('\n').map(l => l.trim()).filter(Boolean);
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (
+      !/^\d{1,2}:\d{2}/.test(line) &&
+      !/^\d+\s*(?:s|seg|m|min|mins|h|hr|hrs|d)\b/i.test(line) &&
+      !/^(?:ayer|yesterday|hoy|today|ahora|now)$/i.test(line) &&
+      !line.includes('Lead') &&
+      line !== cardName &&
+      !/^(?:🔵|🟣|🟠|🌸|🟢|⏳|⭐|👑)/.test(line)
+    ) {
+      return line;
+    }
+  }
+  return '';
+}
+
+function hasCardOutgoingSignal(card, cardName = '') {
+  if (!card) return false;
+  const hasOutgoingDomIcon = Boolean(card.querySelector('[data-pw="ico-msg-outgoing"], .icon-mdi-arrow-top-right, [class*="arrow-top-right"], [class*="arrow-up-right"]'));
+  if (hasOutgoingDomIcon) return true;
+  const hasIncomingDomIcon = Boolean(card.querySelector('[data-pw="ico-msg-incoming"], .icon-mdi-arrow-bottom-left, [class*="arrow-bottom-left"], [class*="arrow-down-left"]'));
+  if (hasIncomingDomIcon) return false;
+  const cardText = card.innerText || '';
+  const snippet = getCardPreviewSnippetText(card, cardName);
+  return Boolean(snippet.includes('↗') || snippet.startsWith('You:') || snippet.startsWith('Tú:') || cardText.includes('↗'));
+}
+
+function hasCardClosedSignal(card) {
+  if (!card) return false;
+  const closedSelector = '[class*="icon-tick-circle"], [class*="tick-circle"], [class*="check-circle"], [class*="circle-check"], [data-pw*="closed"], [data-pw*="mark-done"], .dls\\:text-icon-success, .dls\\:fill-icon-success, [class*="text-icon-success"], [class*="fill-icon-success"], [class*="bg-icon-success"]';
+  if (card.querySelectorAll) {
+    const matches = Array.from(card.querySelectorAll(closedSelector));
+    if (matches.some(el => !el.closest?.('.v-chip, .radar-chat-badge, [class*="lifecycle"]'))) {
+      return true;
+    }
+  } else if (card.querySelector && card.querySelector(closedSelector)) {
+    return true;
+  }
+
+  const assigneeEl = card.querySelector ? card.querySelector('[data-pw="messages-conversation-item-assignee"]') : null;
+  const statusSlot = assigneeEl?.previousElementSibling;
+  if (statusSlot) {
+    const slotNodes = statusSlot.querySelectorAll ? Array.from(statusSlot.querySelectorAll('i, svg, span, div')) : [];
+    for (const el of slotNodes) {
+      if (el.closest?.('.v-chip, .radar-chat-badge, [class*="lifecycle"]')) continue;
+      const cls = String(el.className?.baseVal ?? el.className ?? '').toLowerCase();
+      const meta = [
+        el.getAttribute?.('title') || '',
+        el.getAttribute?.('aria-label') || '',
+        el.getAttribute?.('data-tooltip') || ''
+      ].join(' ').toLowerCase();
+      if (/clock|timer|snooze/.test(`${cls} ${meta}`)) continue;
+      if (/tick|check|done|close|cerrad|resolv|success/.test(`${cls} ${meta}`)) return true;
+      if (typeof getComputedStyle === 'function' && (el.tagName === 'I' || el.tagName === 'i' || el.tagName === 'SVG' || el.tagName === 'svg' || el.tagName === 'SPAN' || el.tagName === 'span')) {
+        try {
+          const st = getComputedStyle(el);
+          const colorMatch = `${st.color || ''} ${st.fill || ''} ${st.backgroundColor || ''}`.match(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+          if (colorMatch && Number(colorMatch[2]) > Number(colorMatch[1]) + 35 && Number(colorMatch[2]) >= 120) {
+            return true;
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  const cardTextLower = String(card.innerText || '').toLowerCase();
+  return cardTextLower.includes('conversation closed') || cardTextLower.includes('conversación cerrada');
+}
+
+const SLA_CLOSED_WINDOW_BANNER_RE = /(?:\b(?:instagram|facebook|messenger|whatsapp)(?:'s)?\s+(?:24-?hour\s+)?messaging\s+window\s+closed\b|\bmessaging\s+window\s+(?:has\s+)?closed\b|\bmeta\s+does\s+not\s+allow\s+sending\s+messages\b|\byou\s+can\s+only\s+send\s+(?:whatsapp\s+)?templates?\b|\boutside\s+(?:the\s+)?(?:24-?hour|7-?day)\s+messaging\s+window\b|\bventana\s+de\s+mensaj(?:es|er[ií]a)\s+(?:cerrada|expirad[ao])\b|\bfuera\s+de\s+la\s+ventana\s+de\s+(?:24\s*horas|7\s*d[ií]as|mensajer[ií]a)\b)/i;
+
+function isOpenChatMessagingWindowClosedInDom() {
+  if (typeof document === 'undefined') return false;
+  try {
+    const candidateEls = document.querySelectorAll(
+      '[class*="composer"], [data-pw*="composer"], [data-pendo*="composer"], [class*="messaging-window"], [class*="window-closed"], [role="alert"], .v-alert'
+    );
+    for (const el of candidateEls) {
+      const txt = String(el?.innerText || el?.textContent || '').trim();
+      if (txt && SLA_CLOSED_WINDOW_BANNER_RE.test(txt)) return true;
+    }
+    const mainEl = document.querySelector('main, [data-pendo="messages-page"], .messages-page');
+    if (mainEl) {
+      const tailTxt = String(mainEl.innerText || mainEl.textContent || '').slice(-1600);
+      if (tailTxt && SLA_CLOSED_WINDOW_BANNER_RE.test(tailTxt)) return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function isOpenChatClosedInDom() {
+  if (typeof document === 'undefined') return false;
+  if (document.querySelector('[data-pendo*="reopen"]')) return true;
+  const statusBtn = document.querySelector('[data-pendo="messages-close-conv"], [data-pw="btn-mark-done"], .contact-status--btn');
+  if (statusBtn) {
+    const txt = String(statusBtn.innerText || statusBtn.textContent || '').toLowerCase().trim();
+    if (/\b(reopen|reabrir)\b/i.test(txt)) return true;
+  }
+  return false;
+}
+
+function isOutgoingBubbleFromApiOrBot(bubbleEl) {
+  if (!bubbleEl) return false;
+  const selfUid = getSlaSelfIdentity().uid;
+  const hasSelfAvatar = Boolean(
+    selfUid &&
+    bubbleEl.querySelectorAll &&
+    Array.from(bubbleEl.querySelectorAll('img[src]')).some(img => String(img.getAttribute('src') || '').includes(`/avatar/${selfUid}`))
+  );
+
+  const hasExplicitApiAttr = Boolean(
+    bubbleEl.querySelector && bubbleEl.querySelector(
+      '[class*="icon-api"], [class*="workflow"], [class*="robot"], [class*="automation"], [data-pw*="api"], [data-pw*="bot"], [title*="API" i], [title*="Workflow" i], [title*="Bot" i], [aria-label*="API" i]'
+    )
+  );
+  let hasApiBadgeText = false;
+  if (!hasExplicitApiAttr && bubbleEl.querySelectorAll) {
+    const badges = Array.from(bubbleEl.querySelectorAll('span, div, button'));
+    for (const b of badges) {
+      if (b.children && b.children.length > 0) continue;
+      const t = String(b.innerText || b.textContent || '').trim();
+      if (t.length >= 2 && t.length <= 4 && /^(?:api|bot|ai)$/i.test(t)) {
+        hasApiBadgeText = true;
+        break;
+      }
+    }
+  }
+
+  const rawBubbleText = String(bubbleEl.innerText || bubbleEl.textContent || '')
+    .replace(/\b(?:API|BOT|AI)\b/g, ' ')
+    .replace(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const bubbleKind = !hasSelfAvatar && rawBubbleText && typeof classifyAutomatedApiMessage === 'function'
+    ? classifyAutomatedApiMessage(rawBubbleText)
+    : null;
+  if (bubbleKind === 'wait_apology') {
+    return true;
+  }
+
+  if ((hasExplicitApiAttr || hasApiBadgeText) && !hasSelfAvatar && rawBubbleText && typeof rememberLearnedSlaApiSnippet === 'function') {
+    if (rememberLearnedSlaApiSnippet(rawBubbleText)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function shouldClearSlaFromAudit(audit) {
+  if (!audit || !audit.ok) return false;
+  const isWaitApology = Boolean(audit.lastIsWaitApology || audit.lastMsgApiKind === 'wait_apology');
+  return Boolean(
+    !audit.isOpen ||
+    !audit.isMine ||
+    audit.isUnassigned ||
+    audit.isAssignedToOtherHuman ||
+    audit.isAlreadyReplied ||
+    audit.isMessagingWindowClosed ||
+    (audit.lastTraffic === 'outgoing' && !isWaitApology)
+  );
+}
+
+function inspectOpenChatThreadSla() {
+  if (typeof document === 'undefined') return 'none';
+  const nodes = Array.from(document.querySelectorAll('[data-pw="incoming-message"], [data-pw="outgoing-message"]'))
+    .filter(el => !el.closest('[data-pw*="comment"], [class*="internal-comment"]'));
+  if (nodes.length === 0) return 'none';
+
+  const ordered = nodes.map((el, domOrder) => {
+    const wrapper = el.closest('[data-index]');
+    const idxAttr = wrapper ? Number(wrapper.getAttribute('data-index')) : NaN;
+    const topVal = wrapper ? parseFloat(wrapper.style?.top || '') : NaN;
+    return {
+      el,
+      idxScore: Number.isFinite(idxAttr) ? idxAttr : domOrder,
+      topScore: Number.isFinite(topVal) ? topVal : domOrder,
+      domOrder
+    };
+  }).sort((a, b) => (a.idxScore - b.idxScore) || (a.topScore - b.topScore) || (a.domOrder - b.domOrder));
+
+  let sawApiOutgoing = false;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const el = ordered[i].el;
+    const pw = el?.getAttribute('data-pw');
+    if (pw === 'outgoing-message') {
+      if (isOutgoingBubbleFromApiOrBot(el)) {
+        sawApiOutgoing = true;
+        continue;
+      }
+      return 'human_outgoing';
+    }
+    if (pw === 'incoming-message') {
+      return 'incoming_waiting';
+    }
+  }
+  return sawApiOutgoing ? 'api_only' : 'none';
+}
+
+function isOpenChatLastMessageOutgoing() {
+  return inspectOpenChatThreadSla() === 'human_outgoing';
+}
+
+function isMineInboxSelected() {
+  const nativeMine = document.querySelector('[data-pendo="messages-mine-inbox"]') || document.querySelector('button[data-id="-2"]');
+  if (nativeMine && (nativeMine.classList.contains('dls:bg-bg-navigation') || nativeMine.classList.contains('is-active'))) {
+    return true;
+  }
+  const nativeAll = document.querySelector('[data-pendo="messages-all-inbox"]') || document.querySelector('button[data-id="-1"]');
+  if (nativeAll && (nativeAll.classList.contains('dls:bg-bg-navigation') || nativeAll.classList.contains('is-active'))) {
+    return false;
+  }
+  return typeof window !== 'undefined' && window.__radar_active_inbox_view === 'mine';
+}
+
+function scheduleSlaPersist() {
+  if (_slaPersistTimer) return;
+  _slaPersistTimer = setTimeout(() => {
+    _slaPersistTimer = null;
+    if (typeof slaWaitingChats !== 'undefined') {
+      const keys = Object.keys(slaWaitingChats);
+      if (keys.length > 150) {
+        const sorted = keys
+          .map(k => ({ k, ts: Number(slaWaitingChats[k]?.waitingSinceMs) || 0 }))
+          .sort((a, b) => b.ts - a.ts);
+        for (let i = 150; i < sorted.length; i++) {
+          delete slaWaitingChats[sorted[i].k];
+        }
+      }
+      safeStorageSet({ slaWaitingChats, slaOwnerUid: slaOwnerUid || '' });
+    }
+  }, 1200);
+}
+
+function upsertSlaWaitingChat(conversationId, opts = {}) {
+  const cId = String(conversationId || '').trim();
+  if (!cId || typeof slaWaitingChats === 'undefined') return null;
+
+  const now = Date.now();
+  const prev = slaWaitingChats[cId];
+  const rawSince = Number(opts.waitingSinceMs);
+  const rawLastIn = Number(opts.lastIncomingMs) || rawSince;
+  if (Number.isFinite(rawLastIn) && rawLastIn > 0 && (now - rawLastIn) >= SLA_MAX_HISTORY_LOOKBACK_MS) {
+    if (slaWaitingChats[cId]) clearSlaWaitingChat(cId, { suppressBackfillMs: 12 * 3600000 });
+    return null;
+  }
+  const validSince = Number.isFinite(rawSince) && rawSince > 0 && (now - rawSince) < SLA_MAX_HISTORY_LOOKBACK_MS
+    ? rawSince
+    : (Number.isFinite(rawLastIn) && rawLastIn > 0 && (now - rawLastIn) < SLA_MAX_HISTORY_LOOKBACK_MS ? rawLastIn : now);
+  const cleanName = String(opts.name || '').trim();
+
+  if (prev) {
+    if (opts.allowEarlier && Number.isFinite(Number(prev.waitingSinceMs))) {
+      prev.waitingSinceMs = Math.min(Number(prev.waitingSinceMs), validSince);
+    }
+    prev.lastIncomingMs = Math.max(Number(prev.lastIncomingMs || 0), Number(opts.lastIncomingMs || validSince));
+    if (cleanName && !cleanName.startsWith('Lead #')) {
+      prev.name = cleanName;
+    }
+    if (opts.spaceId) prev.spaceId = String(opts.spaceId);
+    if (opts.verifiedMineAt !== undefined) prev.verifiedMineAt = Number(opts.verifiedMineAt) || 0;
+    prev.updatedAt = now;
+  } else {
+    slaWaitingChats[cId] = {
+      conversationId: cId,
+      spaceId: String(opts.spaceId || '384258'),
+      name: cleanName || `Lead #${cId}`,
+      waitingSinceMs: validSince,
+      lastIncomingMs: Number(opts.lastIncomingMs || validSince),
+      lastTierAlerted: Number(opts.lastTierAlerted || 0),
+      pausedUntilMs: 0,
+      hasPausaTag: false,
+      verifiedMineAt: opts.verifiedMineAt !== undefined ? (Number(opts.verifiedMineAt) || 0) : (opts.source === 'read_verified' ? now : 0),
+      source: opts.source || 'socket',
+      updatedAt: now
+    };
+  }
+
+  scheduleSlaPersist();
+  if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+  return slaWaitingChats[cId];
+}
+
+function clearSlaWaitingChat(conversationId, opts = {}) {
+  const cId = String(conversationId || '').trim();
+  if (!cId) return false;
+  const suppressMs = opts?.noSuppress ? 0 : (Number.isFinite(Number(opts?.suppressBackfillMs)) ? Number(opts?.suppressBackfillMs) : 60000);
+  if (suppressMs > 0) {
+    _slaSuppressedUntilByChat.set(cId, { untilMs: Date.now() + suppressMs, clearedAtMs: Date.now() });
+  }
+  _slaLastAuditAtByChat.delete(cId);
+  if (typeof slaWaitingChats === 'undefined' || !slaWaitingChats[cId]) return false;
+  delete slaWaitingChats[cId];
+  scheduleSlaPersist();
+  if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+  return true;
+}
+
+function pauseSlaAlertForChat(conversationId, hours = 2) {
+  const cId = String(conversationId || '').trim();
+  if (!cId || typeof slaWaitingChats === 'undefined' || !slaWaitingChats[cId]) return false;
+  slaWaitingChats[cId].pausedUntilMs = Date.now() + (hours * 60 * 60 * 1000);
+  slaWaitingChats[cId].updatedAt = Date.now();
+  safeStorageSet({ slaWaitingChats, slaOwnerUid: slaOwnerUid || '' });
+  if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+  return true;
+}
+
+const _slaReadCardVerifyAtMap = new Map();
+let _slaReadVerifyInFlightCount = 0;
+
+function verifyReadIncomingCardSlaAsync(cId, cardName, estSinceMs, spaceId, opts = {}) {
+  const cleanId = String(cId || '').trim();
+  if (!cleanId || typeof slaWaitingChats === 'undefined') return;
+  if (!opts.forceCheck && slaWaitingChats[cleanId]) return;
+  if (_slaReadVerifyInFlightCount >= 4) return;
+  const now = Date.now();
+  const lastCheck = _slaReadCardVerifyAtMap.get(cleanId) || 0;
+  const cooldownMs = opts.forceCheck ? 45000 : 120000;
+  if (now - lastCheck < cooldownMs) return;
+  _slaReadCardVerifyAtMap.set(cleanId, now);
+  if (_slaReadCardVerifyAtMap.size > 300) {
+    const firstK = _slaReadCardVerifyAtMap.keys().next().value;
+    if (firstK) _slaReadCardVerifyAtMap.delete(firstK);
+  }
+
+  _slaReadVerifyInFlightCount++;
+  setTimeout(async () => {
+    try {
+      if (!slaPreAlertsEnabled || isFlashRunningNow()) return;
+      if (!opts.forceCheck && slaWaitingChats[cleanId]) return;
+      const sup = _slaSuppressedUntilByChat.get(cleanId);
+      if (sup && Date.now() < sup.untilMs && estSinceMs <= sup.clearedAtMs + 60000) return;
+
+      const audit = await verifyContactSlaViaBridge(cleanId, spaceId || '384258', { forceMessages: true });
+      if (!audit || !audit.ok) return;
+      if (audit.accountUid) syncSlaAccountOwnership(audit.accountUid);
+      if (shouldClearSlaFromAudit(audit)) {
+        if (audit.isMessagingWindowClosed) clearSlaWaitingChat(cleanId, { suppressBackfillMs: 12 * 3600000 });
+        else clearSlaWaitingChat(cleanId);
+        return;
+      }
+      const auditIsWaitApology = Boolean(audit.lastIsWaitApology || audit.lastMsgApiKind === 'wait_apology');
+      if (!audit.lastDirectionConfirmed || (audit.lastTraffic !== 'incoming' && !auditIsWaitApology)) {
+        return;
+      }
+      const autoPausaOn = typeof isAutoPausaTagEnabled === 'function' && isAutoPausaTagEnabled();
+      const resolvedSince = (audit.lastIncomingMs && Number.isFinite(audit.lastIncomingMs) && audit.lastIncomingMs > 0)
+        ? audit.lastIncomingMs
+        : estSinceMs;
+      if (!resolvedSince || !Number.isFinite(resolvedSince) || (Date.now() - resolvedSince) >= SLA_MAX_HISTORY_LOOKBACK_MS) {
+        clearSlaWaitingChat(cleanId, { suppressBackfillMs: 12 * 3600000 });
+        return;
+      }
+      const entry = upsertSlaWaitingChat(cleanId, {
+        spaceId: spaceId || '384258',
+        name: audit.contactName || cardName || `Lead #${cleanId}`,
+        waitingSinceMs: resolvedSince,
+        lastIncomingMs: resolvedSince,
+        source: audit.fromMessageHistory ? 'api_verified' : 'read_verified',
+        verifiedMineAt: Date.now(),
+        allowEarlier: true
+      });
+      if (entry && audit.fromMessageHistory && audit.lastIncomingMs && Number.isFinite(audit.lastIncomingMs) && (Date.now() - audit.lastIncomingMs) < SLA_MAX_HISTORY_LOOKBACK_MS) {
+        entry.waitingSinceMs = audit.lastIncomingMs;
+        entry.lastIncomingMs = Math.max(Number(entry.lastIncomingMs || 0), audit.lastIncomingMs);
+        scheduleSlaPersist();
+      }
+      if (entry && audit.hasPausaTag && !autoPausaOn) {
+        entry.hasPausaTag = true;
+        entry.pausedUntilMs = Date.now() + 2 * 60 * 60 * 1000;
+        scheduleSlaPersist();
+      }
+    } catch (e) {
+    } finally {
+      _slaReadVerifyInFlightCount = Math.max(0, _slaReadVerifyInFlightCount - 1);
+    }
+  }, 150);
+}
+
+function verifyContactSlaViaBridge(conversationId, spaceId = '384258', opts = {}) {
+  const cId = String(conversationId || '').trim();
+  if (!cId || typeof window === 'undefined') return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    const requestId = `sla_${cId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const timer = setTimeout(() => {
+      if (_slaPendingChecks.has(requestId)) {
+        _slaPendingChecks.delete(requestId);
+        resolve(null);
+      }
+    }, 5500);
+
+    _slaPendingChecks.set(requestId, (result) => {
+      clearTimeout(timer);
+      resolve(result);
+    });
+
+    window.dispatchEvent(new CustomEvent('RADAR_CHECK_CONTACT_SLA', {
+      detail: { requestId, conversationId: cId, spaceId, forceMessages: Boolean(opts.forceMessages) }
+    }));
+  });
+}
+
+function scanMineCardsForSla(chatCards, currentInfo) {
+  if ((typeof slaPreAlertsEnabled !== 'undefined' && !slaPreAlertsEnabled) || !chatCards || chatCards.length === 0) return;
+  const slaSelfNow = getSlaSelfIdentity();
+  if (!slaSelfNow.uid && !slaSelfNow.name) return;
+
+  const activeConvId = currentInfo?.conversationId ? String(currentInfo.conversationId) : '';
+  const activeThreadState = activeConvId ? inspectOpenChatThreadSla() : 'none';
+  const activeChatIsOutgoing = activeThreadState === 'human_outgoing';
+  const activeChatIsIncomingWaiting = activeThreadState === 'incoming_waiting';
+  const activeChatIsClosed = activeConvId ? isOpenChatClosedInDom() : false;
+  const activeWindowClosed = activeConvId ? isOpenChatMessagingWindowClosedInDom() : false;
+  if (activeConvId && activeWindowClosed) {
+    clearSlaWaitingChat(activeConvId, { suppressBackfillMs: 24 * 3600000 });
+    window.dispatchEvent(new CustomEvent('RADAR_SLA_MARK_WINDOW_CLOSED', {
+      detail: { contactId: activeConvId, lastIncomingMs: Number(slaWaitingChats[activeConvId]?.lastIncomingMs || 0) }
+    }));
+  } else if ((activeChatIsOutgoing || activeChatIsClosed) && activeConvId) {
+    clearSlaWaitingChat(activeConvId, { suppressBackfillMs: activeChatIsClosed ? 120000 : 60000 });
+  } else if (activeConvId && activeChatIsIncomingWaiting && !activeChatIsClosed && !activeWindowClosed && !(watchedLeads[activeConvId]?.sale?.isSold)) {
+    const openAssigneeSt = getOpenChatSlaAssigneeState();
+    if (openAssigneeSt && (openAssigneeSt.isOtherHuman || openAssigneeSt.isUnassigned || openAssigneeSt.isSalesAgent || !openAssigneeSt.isMine)) {
+      clearSlaWaitingChat(activeConvId);
+    } else if (openAssigneeSt?.isMine && !slaWaitingChats[activeConvId]) {
+      const supActive = _slaSuppressedUntilByChat.get(activeConvId);
+      const nowActive = Date.now();
+      if (!supActive || nowActive >= supActive.untilMs) {
+        let estWaitMin = 15;
+        try {
+          const activeCardEl = document.querySelector(`a[href*="/inbox/${activeConvId}"]`);
+          if (activeCardEl) {
+            const cardTimeEl = activeCardEl.querySelector('time, [class*="time"], [data-pw*="time"], [class*="date"]');
+            const cardTimeTxt = (cardTimeEl?.innerText || (typeof extractCardTime === 'function' ? extractCardTime(activeCardEl.innerText || '') : '') || '').toLowerCase().trim();
+            const cardMins = typeof parseTimeMinutesAgo === 'function' ? parseTimeMinutesAgo(cardTimeTxt) : null;
+            if (cardMins !== null && cardMins >= 1 && cardMins < 5760) {
+              estWaitMin = cardMins;
+            }
+          }
+          const openComments = Array.from(document.querySelectorAll('[data-pw*="comment"], [class*="comment"]'));
+          for (const cm of openComments) {
+            const cTxt = String(cm.innerText || cm.textContent || '');
+            if (!/esperando\s+tu\s+respuesta/i.test(cTxt)) continue;
+            const hrM = cTxt.match(/lleva\s+(\d+)\s*h(?:\s*(\d+)\s*m)?/i);
+            const mnM = cTxt.match(/lleva\s+(\d+)\s*min/i) || cTxt.match(/,\s*(\d+)\s*min\b/i);
+            if (hrM) estWaitMin = Math.max(estWaitMin, Number(hrM[1]) * 60 + (hrM[2] ? Number(hrM[2]) : 0));
+            else if (mnM) estWaitMin = Math.max(estWaitMin, Number(mnM[1]));
+          }
+        } catch (e) {}
+        const activeName = (typeof getActiveContactName === 'function' ? getActiveContactName() : '') || watchedLeads[activeConvId]?.name || `Lead #${activeConvId}`;
+        const estSince = nowActive - estWaitMin * 60000;
+        const activeSpaceId = currentInfo?.spaceId || watchedLeads[activeConvId]?.spaceId || '384258';
+        upsertSlaWaitingChat(activeConvId, {
+          spaceId: activeSpaceId,
+          name: activeName,
+          waitingSinceMs: estSince,
+          lastIncomingMs: estSince,
+          source: 'open_thread_api',
+          allowEarlier: true
+        });
+        verifyReadIncomingCardSlaAsync(activeConvId, activeName, estSince, activeSpaceId, { forceCheck: true });
+      }
+    }
+  }
+
+  const mineSelected = isMineInboxSelected();
+  const unrepliedFilterOn = isUnrepliedFilterActive();
+  const now = Date.now();
+  const newlySeenMineIds = [];
+
+  chatCards.forEach((card) => {
+    const cardConvId = extractCardConversationId(card);
+    if (!cardConvId) return;
+
+    const watched = watchedLeads[cardConvId];
+    if (watched && watched.sale && watched.sale.isSold) {
+      clearSlaWaitingChat(cardConvId);
+      return;
+    }
+
+    if (hasCardClosedSignal(card) || (activeConvId && cardConvId === activeConvId && activeChatIsClosed)) {
+      clearSlaWaitingChat(cardConvId, { suppressBackfillMs: 120000 });
+      return;
+    }
+
+    const assigneeState = getCardSlaAssigneeState(card, watched);
+    if (assigneeState === 'other') {
+      clearSlaWaitingChat(cardConvId);
+      return;
+    }
+
+    const isMineCard = Boolean(
+      assigneeState === 'mine' ||
+      (mineSelected && assigneeState !== 'other')
+    );
+    if (!isMineCard) return;
+
+    if (!_slaReportedOwnedIds.has(cardConvId)) {
+      _slaReportedOwnedIds.add(cardConvId);
+      newlySeenMineIds.push(cardConvId);
+    }
+
+    const cardText = card.innerText || '';
+    if (!cardText.trim()) return;
+
+    const cardName = getCardContactName(card) || watched?.name || phraseTrackedLeads[cardConvId]?.name || `Lead #${cardConvId}`;
+    const cardSnippet = getCardPreviewSnippetText(card, cardName);
+    const cardApiKind = typeof classifyAutomatedApiMessage === 'function'
+      ? (classifyAutomatedApiMessage(cardSnippet) || classifyAutomatedApiMessage(cardText))
+      : null;
+    const isOpenActiveOutgoing = Boolean(activeConvId && cardConvId === activeConvId && activeChatIsOutgoing);
+    const isOpenActiveWaiting = Boolean(activeConvId && cardConvId === activeConvId && activeChatIsIncomingWaiting);
+    const hasOutgoingCard = hasCardOutgoingSignal(card, cardName);
+
+    if (isOpenActiveOutgoing) {
+      clearSlaWaitingChat(cardConvId, { suppressBackfillMs: 60000 });
+      return;
+    }
+
+    const timeEl = card.querySelector('time, [class*="time"], [data-pw*="time"], [class*="date"]');
+    const timeText = (timeEl?.innerText || (typeof extractCardTime === 'function' ? extractCardTime(cardText) : '') || '').toLowerCase().trim();
+    const minsAgo = typeof parseTimeMinutesAgo === 'function' ? parseTimeMinutesAgo(timeText) : null;
+
+    if (cardApiKind === 'api_followup') {
+      if (!isOpenActiveWaiting) {
+        clearSlaWaitingChat(cardConvId, { suppressBackfillMs: 120000 });
+      }
+      return;
+    }
+
+    if (hasOutgoingCard && !cardApiKind) {
+      const maybeWaitApologyCard = /(?:locura|perdona|disculpa|demora|espera|tardanza|calma)/i.test(cardSnippet || cardText);
+      if (slaWaitingChats[cardConvId] || maybeWaitApologyCard) {
+        const estOutSinceMs = now - Math.round((minsAgo !== null ? minsAgo : 120) * 60000);
+        verifyReadIncomingCardSlaAsync(cardConvId, cardName, estOutSinceMs, currentInfo?.spaceId || watched?.spaceId || '384258', { forceCheck: true });
+      }
+      return;
+    }
+
+    if (cardApiKind) {
+      if (!slaWaitingChats[cardConvId] && (cardApiKind === 'wait_apology' || isOpenActiveWaiting)) {
+        const waitMins = cardApiKind === 'wait_apology'
+          ? (minsAgo !== null && minsAgo < 1440 ? Math.max(120, minsAgo) : 120)
+          : (minsAgo !== null && minsAgo >= 5 && minsAgo < 1440 ? minsAgo : 30);
+        const estSinceMs = now - Math.round(waitMins * 60000);
+        const sup = _slaSuppressedUntilByChat.get(cardConvId);
+        if (!sup || now >= sup.untilMs || estSinceMs > sup.clearedAtMs + 60000) {
+          upsertSlaWaitingChat(cardConvId, {
+            spaceId: currentInfo?.spaceId || watched?.spaceId || '384258',
+            name: cardName,
+            waitingSinceMs: estSinceMs,
+            lastIncomingMs: estSinceMs,
+            source: cardApiKind === 'wait_apology' ? 'api_apology' : 'open_thread_api',
+            allowEarlier: false
+          });
+        }
+      }
+      return;
+    }
+
+    const hasIncomingDomIcon = Boolean(card.querySelector('[data-pw="ico-msg-incoming"], .icon-mdi-arrow-bottom-left, [class*="arrow-bottom-left"], [class*="arrow-down-left"]'));
+    const hasUnreadDomBadge = Boolean(card.querySelector('[data-pw="messages-conversation-item-unread"]'));
+    const effectiveMinsAgo = minsAgo !== null ? minsAgo : (isOpenActiveWaiting ? 5 : null);
+
+    if (!hasIncomingDomIcon && !cardText.includes('↙') && !hasUnreadDomBadge && !isOpenActiveWaiting) {
+      return;
+    }
+
+    if (minsAgo !== null && minsAgo >= 5760) {
+      if (slaWaitingChats[cardConvId]) {
+        clearSlaWaitingChat(cardConvId, { suppressBackfillMs: 12 * 3600000 });
+      }
+      return;
+    }
+
+    if (!hasUnreadDomBadge && !unrepliedFilterOn && !isOpenActiveWaiting) {
+      if ((effectiveMinsAgo === null || (effectiveMinsAgo >= 1 && effectiveMinsAgo < 5760)) && !slaWaitingChats[cardConvId]) {
+        const estReadSinceMs = now - Math.round((effectiveMinsAgo !== null ? effectiveMinsAgo : 60) * 60000);
+        verifyReadIncomingCardSlaAsync(cardConvId, cardName, estReadSinceMs, currentInfo?.spaceId || watched?.spaceId || '384258');
+      }
+      return;
+    }
+
+    if (effectiveMinsAgo !== null && effectiveMinsAgo >= 1 && effectiveMinsAgo < 5760 && !slaWaitingChats[cardConvId]) {
+      const estSinceMs = now - Math.round(effectiveMinsAgo * 60000);
+      const sup = _slaSuppressedUntilByChat.get(cardConvId);
+      if (sup && now < sup.untilMs && estSinceMs <= sup.clearedAtMs + 60000) {
+        return;
+      }
+      upsertSlaWaitingChat(cardConvId, {
+        spaceId: currentInfo?.spaceId || watched?.spaceId || '384258',
+        name: cardName,
+        waitingSinceMs: estSinceMs,
+        lastIncomingMs: estSinceMs,
+        source: isOpenActiveWaiting ? 'open_thread_api' : 'mine_scan',
+        allowEarlier: false
+      });
+    }
+  });
+
+  if (newlySeenMineIds.length > 0 && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('RADAR_SLA_REMEMBER_OWNED_IDS', {
+      detail: { ids: newlySeenMineIds }
+    }));
+  }
+}
+
+function fireSlaPreAlert(entry, tierInfo, activeWaitMs) {
+  if (!entry || !tierInfo) return;
+  const nowSound = Date.now();
+  if (nowSound - lastGlobalAlertSoundTime >= 3500) {
+    lastGlobalAlertSoundTime = nowSound;
+    playSalesAlertSound();
+  }
+
+  const waitLabel = typeof formatSlaDurationShort === 'function'
+    ? formatSlaDurationShort(activeWaitMs)
+    : `${Math.floor(activeWaitMs / 60000)}m`;
+
+  if (typeof showSlaPreAlertToast === 'function') {
+    showSlaPreAlertToast(entry, tierInfo, waitLabel);
+  }
+
+  const isAppFocused = typeof document !== 'undefined' && document.hasFocus() && !document.hidden;
+  if (!isAppFocused) {
+    const spaceId = entry.spaceId || parseCurrentUrl().spaceId || '384258';
+    safeSendMessage({
+      type: 'NOTIFY_SLA_PREALERT',
+      payload: {
+        contactName: entry.name || `Lead #${entry.conversationId}`,
+        waitLabel,
+        targetLabel: tierInfo.targetLabel,
+        tier: tierInfo.tier,
+        conversationId: entry.conversationId,
+        spaceId,
+        fullUrl: `https://app.respond.io/space/${spaceId}/inbox/${entry.conversationId}`
+      }
+    });
+  }
+
+  if (typeof updateSlaAlertPillUI === 'function') {
+    updateSlaAlertPillUI();
+  }
+}
+
+async function evaluateSlaPreAlerts() {
+  if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+  if ((typeof slaPreAlertsEnabled !== 'undefined' && !slaPreAlertsEnabled) || isFlashRunningNow()) return;
+  if (typeof slaWaitingChats === 'undefined') return;
+  if (_slaEvalInProgress) return;
+
+  const slaSelfNow = getSlaSelfIdentity();
+  if (!slaSelfNow.uid && !slaSelfNow.name) return;
+
+  const nowMs = Date.now();
+  _slaEvalInProgress = true;
+  try {
+    const activeInfo = parseCurrentUrl();
+    const activeConvId = activeInfo?.conversationId ? String(activeInfo.conversationId) : '';
+    const activeIsClosedDom = activeConvId ? isOpenChatClosedInDom() : false;
+    const activeWindowClosedDom = activeConvId ? isOpenChatMessagingWindowClosedInDom() : false;
+    if (activeConvId && activeWindowClosedDom) {
+      clearSlaWaitingChat(activeConvId, { suppressBackfillMs: 24 * 3600000 });
+      window.dispatchEvent(new CustomEvent('RADAR_SLA_MARK_WINDOW_CLOSED', {
+        detail: { contactId: activeConvId, lastIncomingMs: Number(slaWaitingChats[activeConvId]?.lastIncomingMs || 0) }
+      }));
+    } else if (activeConvId && (activeIsClosedDom || isOpenChatLastMessageOutgoing())) {
+      clearSlaWaitingChat(activeConvId, { suppressBackfillMs: activeIsClosedDom ? 120000 : 60000 });
+    }
+
+    const rawAllEntries = Object.values(slaWaitingChats).filter(e => e && e.conversationId);
+    for (const staleEntry of rawAllEntries) {
+      const refMs = Number(staleEntry.lastIncomingMs || staleEntry.waitingSinceMs);
+      if (!Number.isFinite(refMs) || (nowMs - refMs) >= SLA_MAX_HISTORY_LOOKBACK_MS) {
+        clearSlaWaitingChat(staleEntry.conversationId, { suppressBackfillMs: 12 * 3600000 });
+      }
+    }
+    const allEntries = Object.values(slaWaitingChats).filter(e => e && e.conversationId);
+    const candidates = allEntries
+      .filter((entry) => {
+        if (entry.pausedUntilMs && nowMs < entry.pausedUntilMs) return false;
+        const activeWaitMs = computeSlaActiveWaitMs(entry.waitingSinceMs, nowMs);
+        const tierInfo = getSlaPreAlertTierInfo(activeWaitMs);
+        return Boolean(tierInfo && (entry.lastTierAlerted || 0) < tierInfo.tier);
+      })
+      .sort((a, b) => a.waitingSinceMs - b.waitingSinceMs);
+
+    const staleVerify = allEntries
+      .filter(entry => {
+        if (candidates.includes(entry)) return false;
+        const isUnverified = !Number(entry.verifiedMineAt);
+        const minAge = isUnverified ? 12000 : 45000;
+        return (nowMs - (_slaLastAuditAtByChat.get(entry.conversationId) || 0)) >= minAge;
+      })
+      .sort((a, b) => (Number(a.verifiedMineAt || 0) - Number(b.verifiedMineAt || 0)) || ((_slaLastAuditAtByChat.get(a.conversationId) || 0) - (_slaLastAuditAtByChat.get(b.conversationId) || 0)))
+      .slice(0, 12);
+
+    for (const entry of [...candidates, ...staleVerify]) {
+      if (isFlashRunningNow() || !slaPreAlertsEnabled) break;
+      const cId = entry.conversationId;
+      const cardEl = typeof document !== 'undefined' ? document.querySelector(`a[href*="/inbox/${cId}"]`) : null;
+      if (
+        (activeConvId && cId === activeConvId && (activeIsClosedDom || activeWindowClosedDom || isOpenChatLastMessageOutgoing())) ||
+        (cardEl && (hasCardClosedSignal(cardEl) || getCardSlaAssigneeState(cardEl, watchedLeads[cId]) === 'other'))
+      ) {
+        clearSlaWaitingChat(cId, { suppressBackfillMs: (activeConvId && cId === activeConvId && activeWindowClosedDom) ? 24 * 3600000 : 120000 });
+        continue;
+      }
+
+      const lastAudit = _slaLastAuditAtByChat.get(cId) || 0;
+      const isEstimatedEntry = (
+        !entry.verifiedMineAt ||
+        entry.source === 'open_thread_api' ||
+        entry.source === 'mine_scan' ||
+        entry.source === 'api_apology' ||
+        entry.source === 'read_verified' ||
+        entry.source === 'inbox_preload_inferred' ||
+        entry.source === 'socket_unverified'
+      );
+      if (nowMs - lastAudit < (isEstimatedEntry ? 6000 : 25000)) continue;
+      _slaLastAuditAtByChat.set(cId, Date.now());
+
+      const audit = await verifyContactSlaViaBridge(cId, entry.spaceId || '384258', { forceMessages: isEstimatedEntry });
+      if (!audit || !audit.ok) continue;
+      if (audit.accountUid) syncSlaAccountOwnership(audit.accountUid);
+
+      if (audit.contactName && !audit.contactName.startsWith('Lead #')) {
+        entry.name = audit.contactName;
+      }
+
+      if (shouldClearSlaFromAudit(audit)) {
+        clearSlaWaitingChat(cId, audit.isMessagingWindowClosed ? { suppressBackfillMs: 12 * 3600000 } : undefined);
+        continue;
+      }
+
+      entry.verifiedMineAt = Date.now();
+
+      const autoPausaEnabledNow = typeof isAutoPausaTagEnabled === 'function' && isAutoPausaTagEnabled();
+      if (audit.hasPausaTag && !autoPausaEnabledNow) {
+        entry.hasPausaTag = true;
+        entry.pausedUntilMs = Date.now() + 2 * 60 * 60 * 1000;
+        scheduleSlaPersist();
+        continue;
+      } else if (entry.hasPausaTag && (!audit.hasPausaTag || autoPausaEnabledNow)) {
+        entry.hasPausaTag = false;
+        entry.pausedUntilMs = 0;
+        scheduleSlaPersist();
+      }
+
+      if (audit.lastIncomingMs && Number.isFinite(audit.lastIncomingMs) && (Date.now() - audit.lastIncomingMs) < SLA_MAX_HISTORY_LOOKBACK_MS) {
+        const prevSince = Number(entry.waitingSinceMs) || 0;
+        const wasEstimate = (
+          entry.source === 'open_thread_api' ||
+          entry.source === 'mine_scan' ||
+          entry.source === 'api_apology' ||
+          entry.source === 'read_verified' ||
+          entry.source === 'inbox_preload' ||
+          entry.source === 'inbox_preload_inferred' ||
+          entry.source === 'socket' ||
+          entry.source === 'socket_unverified' ||
+          entry.source === 'mention'
+        );
+        if (wasEstimate || audit.fromMessageHistory) {
+          entry.waitingSinceMs = audit.lastIncomingMs;
+        } else if (!prevSince || audit.lastIncomingMs < prevSince) {
+          entry.waitingSinceMs = audit.lastIncomingMs;
+        }
+        entry.lastIncomingMs = Math.max(Number(entry.lastIncomingMs || 0), audit.lastIncomingMs);
+        entry.source = audit.fromMessageHistory ? 'api_verified' : (entry.source || 'api_verified');
+        if (Math.abs(entry.waitingSinceMs - prevSince) > 30000) {
+          entry.updatedAt = Date.now();
+          scheduleSlaPersist();
+          if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+        }
+      }
+
+      const freshWaitMs = computeSlaActiveWaitMs(entry.waitingSinceMs, Date.now());
+      const freshTier = getSlaPreAlertTierInfo(freshWaitMs);
+      if (!freshTier || (entry.lastTierAlerted || 0) >= freshTier.tier) continue;
+
+      entry.lastTierAlerted = freshTier.tier;
+      entry.updatedAt = Date.now();
+      scheduleSlaPersist();
+      fireSlaPreAlert(entry, freshTier, freshWaitMs);
+    }
+  } finally {
+    _slaEvalInProgress = false;
+    if (typeof updateSlaAlertPillUI === 'function') updateSlaAlertPillUI();
+  }
+}
+
 // =========================================================================
 // Procesador de Acciones de Cuenta en Tiempo Real + Snapshot Offline
 // =========================================================================
@@ -2921,6 +4369,9 @@ if (typeof window !== 'undefined' && !window.__radarAccountActivityListenersAtta
     const d = e?.detail || {};
     const vUid = String(d.verifiedUserId || '').trim();
     const vName = String(d.verifiedUserName || '').trim();
+    if (vUid && typeof syncSlaAccountOwnership === 'function') {
+      syncSlaAccountOwnership(vUid);
+    }
     if (vUid || vName) {
       const prevKey = typeof resolveCurrentActivityAccount === 'function' ? resolveCurrentActivityAccount().key : '';
       const updated = typeof setActiveActivityAccount === 'function'

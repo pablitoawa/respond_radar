@@ -84,6 +84,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.type === 'NOTIFY_SLA_PREALERT') {
+    handleSlaPreAlertNotification(request.payload);
+    sendResponse({ success: true });
+    return true;
+  }
+
   if (request.type === 'NAVIGATE_TO_CHAT') {
     navigateToChat(request.payload);
     sendResponse({ success: true });
@@ -172,6 +178,27 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
     notificationToChatMap.delete(notificationId);
   }
 });
+
+// Pre-Alertas SLA (cuando la pestaña de Respond está en segundo plano)
+async function handleSlaPreAlertNotification(payload) {
+  const { contactName, waitLabel, targetLabel, tier, conversationId, spaceId, fullUrl } = payload || {};
+  const notificationId = `radar-sla-${conversationId}-t${tier || 0}-${Date.now()}`;
+  notificationToChatMap.set(notificationId, { conversationId, spaceId, fullUrl });
+
+  const iconUrl = chrome.runtime.getURL('icons/icon128.png');
+  const title = (Number(tier) >= 4)
+    ? `🚨 SLA CRÍTICO: ${contactName || 'Lead'} (${waitLabel})`
+    : `⏱️ Pre-Alerta SLA: ${contactName || 'Lead'} (${waitLabel})`;
+
+  chrome.notifications.create(notificationId, {
+    type: 'basic',
+    iconUrl,
+    title,
+    message: `Próximo límite: ${targetLabel || 'Revisión SLA'}. Haz clic para abrir y responder o cerrar.`,
+    priority: 2,
+    requireInteraction: Boolean(Number(tier) >= 3)
+  });
+}
 
 async function navigateToChat({ url, conversationId, tabId, focusOnly }) {
   try {

@@ -23,6 +23,7 @@ let planPricesConfig = {
   currency: 'EUR'
 };
 let isKeyboardNavEnabled = true;
+let isSlaPreAlertsEnabled = true;
 let isAutoPausaTagEnabled = false;
 let radarBadgeMetric = 'leads';
 let popupActivityLogsByAccount = {};
@@ -111,6 +112,7 @@ async function initData() {
     'commissionConfig',
     'planPricesConfig',
     'keyboardNavigationEnabled',
+    'slaPreAlertsEnabled',
     'autoPausaTagEnabled',
     'radarBadgeMetric',
     'radarActivityLogsByAccount',
@@ -131,6 +133,9 @@ async function initData() {
   }
   if (data.keyboardNavigationEnabled !== undefined) {
     isKeyboardNavEnabled = !!data.keyboardNavigationEnabled;
+  }
+  if (data.slaPreAlertsEnabled !== undefined) {
+    isSlaPreAlertsEnabled = data.slaPreAlertsEnabled !== false;
   }
   if (data.autoPausaTagEnabled !== undefined) {
     isAutoPausaTagEnabled = !!data.autoPausaTagEnabled;
@@ -696,6 +701,13 @@ function setupEventListeners() {
     updateKeyboardNavUI();
   });
 
+  const slaPreAlertsBtn = document.getElementById('toggle-sla-prealerts-btn');
+  slaPreAlertsBtn?.addEventListener('click', async () => {
+    isSlaPreAlertsEnabled = !isSlaPreAlertsEnabled;
+    await chrome.storage.local.set({ slaPreAlertsEnabled: isSlaPreAlertsEnabled });
+    updateSlaPreAlertsUI();
+  });
+
   const autoPausaTagBtn = document.getElementById('toggle-auto-pausa-tag-btn');
   autoPausaTagBtn?.addEventListener('click', async () => {
     isAutoPausaTagEnabled = !isAutoPausaTagEnabled;
@@ -725,6 +737,7 @@ function setupEventListeners() {
   updateSoundUI();
   updateWidgetVisibilityUI();
   updateKeyboardNavUI();
+  updateSlaPreAlertsUI();
   updateAutoPausaTagUI();
   updateBadgeMetricUI();
 }
@@ -1243,6 +1256,21 @@ function updateKeyboardNavUI() {
     if (icon) icon.innerHTML = window.RadarIcons?.render('x', 15) || '';
     if (label) label.innerText = 'Navegación con Teclado Desactivada';
     navSwitch?.classList.remove('active');
+  }
+}
+
+function updateSlaPreAlertsUI() {
+  const icon = document.getElementById('sla-prealerts-icon');
+  const label = document.getElementById('sla-prealerts-label');
+  const slaSwitch = document.getElementById('sla-prealerts-custom-switch');
+  if (isSlaPreAlertsEnabled) {
+    if (icon) icon.innerHTML = window.RadarIcons?.render('clock', 15) || '⏱️';
+    if (label) label.innerText = 'Pre-Alertas SLA Activas (Experimental)';
+    slaSwitch?.classList.add('active');
+  } else {
+    if (icon) icon.innerHTML = window.RadarIcons?.render('bellOff', 15) || '🔕';
+    if (label) label.innerText = 'Pre-Alertas SLA Desactivadas (Experimental)';
+    slaSwitch?.classList.remove('active');
   }
 }
 
@@ -2258,6 +2286,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (changes.keyboardNavigationEnabled !== undefined) {
       isKeyboardNavEnabled = !!changes.keyboardNavigationEnabled.newValue;
       updateKeyboardNavUI();
+    }
+    if (changes.slaPreAlertsEnabled !== undefined) {
+      isSlaPreAlertsEnabled = changes.slaPreAlertsEnabled.newValue !== false;
+      updateSlaPreAlertsUI();
     }
     if (changes.autoPausaTagEnabled !== undefined) {
       isAutoPausaTagEnabled = Boolean(changes.autoPausaTagEnabled.newValue);
